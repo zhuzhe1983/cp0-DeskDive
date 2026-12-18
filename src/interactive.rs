@@ -38,7 +38,11 @@ fn show(state: SessionState) {
     eprintln!("{text}");
 }
 
-pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), Error> {
+pub async fn run(
+    control: &ControlHandle,
+    prompt: Option<String>,
+    daemon: bool,
+) -> Result<(), Error> {
     let mut events = control.events().await?;
     let mut lines = console()?;
     let state = control.status().await?.state;
@@ -46,6 +50,9 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
     let mut writing = false;
     let mut failed = false;
     let mut pending = prompt.is_some();
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     eprintln!("Type a command, /resume or quit. {HINT_DOUBLE_ESC}.");
     show(state);
     if state == SessionState::Terminated {
@@ -54,12 +61,17 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
     if let Some(text) = prompt {
         control.command(text).await?;
     }
-    // Drain a command already accepted from stdin or --prompt. Continuous
-    // voice input alone must never keep a closed terminal session running.
-    while !eof || pending {
+    // Drain a command already accepted from stdin or --prompt. In --daemon mode,
+    // keep running for voice input even when stdin is closed until SIGINT/SIGTERM.
+    while daemon || !eof || pending {
+        #[cfg(unix)]
+        let term = sigterm.recv();
+        #[cfg(not(unix))]
+        let term = std::future::pending::<Option<()>>();
         tokio::select! {
             biased;
             _ = tokio::signal::ctrl_c() => break,
+            _ = term => break,
             event = events.recv() => match event? {
                 SessionEvent::State(state) => {
                     if writing {

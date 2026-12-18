@@ -391,25 +391,39 @@ class DeskDiveApp:
 
     # -- Menu data builders --------------------------------------------------
     def _home_items(self) -> list[dict]:
-        return [
-            {"id": "wizard", "label": self.t("home_wizard"), "val": self.t("home_wizard_val"), "col": T.ACCENT_HI},
-            {"id": "qr", "label": self.t("home_qr"), "val": self.t("home_qr_val"), "col": T.GREEN},
-            {"id": "chat", "label": self.t("home_chat"), "val": self.t("home_chat_val"), "col": T.CYAN},
-            {
-                "id": "screen",
-                "label": self.t("home_screen"),
-                "val": self._screen_mode_label(self.store.capture_screen),
-                "col": T.CYAN,
-            },
-            {
-                "id": "hud",
-                "label": self.t("home_hud"),
-                "val": self.t("on") if self.store.status_hud else self.t("off"),
-                "col": T.GREEN if self.store.status_hud else T.MUTED,
-            },
-            {"id": "doctor", "label": self.t("home_doctor"), "val": self.t("home_doctor_val"), "col": T.AMBER},
-            {"id": "lang", "label": self.t("home_lang"), "val": LANG_LABELS[self.lang], "col": T.TEXT},
-        ]
+        live = self.store.is_agent_running()
+        items: list[dict] = []
+        if self.store.is_provider_ready(self.store.active_provider):
+            items.append(
+                {
+                    "id": "agent",
+                    "label": self.t("home_agent_stop") if live else self.t("home_agent_start"),
+                    "val": self.t("home_agent_stop_val") if live else self.t("home_agent_start_val"),
+                    "col": T.ACCENT_HI if live else T.GREEN,
+                }
+            )
+        items.extend(
+            [
+                {"id": "chat", "label": self.t("home_chat"), "val": self.t("home_chat_val"), "col": T.CYAN},
+                {
+                    "id": "screen",
+                    "label": self.t("home_screen"),
+                    "val": self._screen_mode_label(self.store.capture_screen),
+                    "col": T.CYAN,
+                },
+                {
+                    "id": "hud",
+                    "label": self.t("home_hud"),
+                    "val": self.t("on") if self.store.status_hud else self.t("off"),
+                    "col": T.GREEN if self.store.status_hud else T.MUTED,
+                },
+                {"id": "qr", "label": self.t("home_qr"), "val": self.t("home_qr_val"), "col": T.GREEN},
+                {"id": "wizard", "label": self.t("home_wizard"), "val": self.t("home_wizard_val"), "col": T.ACCENT_HI},
+                {"id": "doctor", "label": self.t("home_doctor"), "val": self.t("home_doctor_val"), "col": T.AMBER},
+                {"id": "lang", "label": self.t("home_lang"), "val": LANG_LABELS[self.lang], "col": T.TEXT},
+            ]
+        )
+        return items
 
     def _wiz2_items(self) -> list[dict]:
         spec = PROVIDER_MAP[self.wiz_provider]
@@ -526,7 +540,18 @@ class DeskDiveApp:
                     self._dirty = True
             elif act.kind == "OK" or (act.kind == "QUICK" and act.value == "7"):
                 chosen = items[self.hub_sel[0]]["id"]
-                if chosen == "wizard":
+                if chosen == "agent":
+                    if self.store.is_agent_running():
+                        self.store.stop_agent()
+                        self.toast(self.t("toast_agent_off"))
+                    else:
+                        ok, detail = self.store.start_agent()
+                        if ok:
+                            self.toast(self.t("toast_agent_on"), dur=2.6)
+                        else:
+                            self.toast(self.t("toast_agent_err", err=detail[:28]), dur=3.0)
+                    self._dirty = True
+                elif chosen == "wizard":
                     self.enter_wizard()
                 elif chosen == "qr":
                     self.enter_qr_setup(self.store.active_provider, "hub")
@@ -534,9 +559,13 @@ class DeskDiveApp:
                     self.open_chat()
                 elif chosen == "screen":
                     nxt = self.store.cycle_capture_screen(1)
+                    if self.store.is_agent_running():
+                        self.store.start_agent()
                     self.toast(self.t("toast_screen", mode=self._screen_mode_label(nxt)))
                 elif chosen == "hud":
                     on = self.store.toggle_status_hud()
+                    if self.store.is_agent_running():
+                        self.store.start_agent()
                     self.toast(self.t("toast_hud", state=self.t("on") if on else self.t("off")))
                 elif chosen == "doctor":
                     self.hub_tab = 2
@@ -994,15 +1023,21 @@ class DeskDiveApp:
             tx += tw + 13
 
         ready = self.store.is_provider_ready(self.store.active_provider)
-        b_lbl = self.t("badge_ready") if ready else self.t("badge_need_key")
+        live = self.store.is_agent_running()
+        if live:
+            b_lbl, b_fg, b_bg = self.t("badge_live"), T.ACCENT_HI, T.FOCUS_BG
+        elif ready:
+            b_lbl, b_fg, b_bg = self.t("badge_ready"), T.GREEN, T.GREEN_BG
+        else:
+            b_lbl, b_fg, b_bg = self.t("badge_need_key"), T.AMBER, T.AMBER_BG
         T.draw_badge(
             draw,
             T.W - 5,
             4,
             b_lbl,
             self.lang,
-            fg=T.GREEN if ready else T.AMBER,
-            bg=T.GREEN_BG if ready else T.AMBER_BG,
+            fg=b_fg,
+            bg=b_bg,
         )
 
         if self.hub_tab == 0:
@@ -1017,20 +1052,25 @@ class DeskDiveApp:
         spec = PROVIDER_MAP[pid]
         ps = self.store.providers[pid]
         ready = self.store.is_provider_ready(pid)
+        live = self.store.is_agent_running()
 
         # Active model summary card (y=26..61)
-        draw.rounded_rectangle([6, 26, T.W - 6, 61], radius=5, fill=T.SURFACE, outline=T.ACCENT if ready else T.AMBER)
+        draw.rounded_rectangle([6, 26, T.W - 6, 61], radius=5, fill=T.SURFACE, outline=T.ACCENT_HI if live else (T.ACCENT if ready else T.AMBER))
         if ready:
             f_top = T.get_font(self.lang, 12, bold=True)
-            f_sub = T.get_font(self.lang, 11, mono=True)
+            f_sub = T.get_font(self.lang, 11, mono=(not live))
             top_txt = f"{spec.name} · {ps.model}"
             draw.text((12, 29), T.truncate_text(draw, top_txt, f_top, T.W - 30), font=f_top, fill=T.TEXT)
-            if spec.env_var:
-                mk = self.store.masked_key(pid)
-                sub_txt = f"{spec.env_var}: {mk}"
+            if live:
+                sub_txt = self.t("home_agent_live_sub")
+                draw.text((12, 45), T.truncate_text(draw, sub_txt, f_sub, T.W - 30), font=f_sub, fill=T.ACCENT_HI)
             else:
-                sub_txt = ps.endpoint
-            draw.text((12, 45), T.truncate_text(draw, sub_txt, f_sub, T.W - 30), font=f_sub, fill=T.GREEN)
+                if spec.env_var:
+                    mk = self.store.masked_key(pid)
+                    sub_txt = f"{spec.env_var}: {mk}"
+                else:
+                    sub_txt = ps.endpoint
+                draw.text((12, 45), T.truncate_text(draw, sub_txt, f_sub, T.W - 30), font=f_sub, fill=T.GREEN)
         else:
             f_top = T.get_font(self.lang, 12, bold=True)
             f_sub = T.get_font(self.lang, 11)

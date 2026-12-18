@@ -169,6 +169,7 @@ _HTML_TEMPLATE = """<!doctype html>
 
     <div class="row">
       <button class="btn btn-primary" id="saveBtn" onclick="saveConfig()">Save to CardputerZero</button>
+      <button class="btn btn-sec" id="agentBtn" onclick="toggleAgent()">Start Voice Listening</button>
       <button class="btn btn-sec" id="docBtn" onclick="runDoctor()">Run Doctor</button>
       <button class="btn btn-danger" id="clrBtn" onclick="clearKey()" style="display:none">Clear Key</button>
     </div>
@@ -196,7 +197,7 @@ const I18N = {
     model: "模型名称 (Model)",
     ep: "接口地址 (Endpoint URL)",
     think: "开启低档深度思考 (thinking = true)",
-    voice: "开启 Gemini 实时语音通道",
+    voice: "开启语音输入 (OpenAI STT / Gemini Live)",
     act: "设为当前默认主力模型",
     scr: "截屏发送目标 (CardputerZero 双屏)",
     optBoth: "双屏一起发（扩展屏 + 小屏幕）",
@@ -204,6 +205,10 @@ const I18N = {
     optExt: "仅发扩展屏 (Prokuon / Wayland)",
     hud: "操作时在屏幕状态栏中间显示 DeskDive 状态栏",
     save: "保存到 CardputerZero",
+    startAgent: "启动语音监听",
+    stopAgent: "停止语音监听 (运行中)",
+    agentStarted: "DeskDive 语音监听已启动！状态栏已亮起橙灯。",
+    agentStopped: "DeskDive 语音监听已停止。",
     doc: "运行环境诊断",
     clr: "清除 Key",
     ready: "已配",
@@ -223,7 +228,7 @@ const I18N = {
     model: "Model Name",
     ep: "Endpoint URL",
     think: "Enable Low Thinking Mode",
-    voice: "Enable Live Voice Passthrough",
+    voice: "Enable Voice Input (OpenAI STT / Gemini Live)",
     act: "Set as active default brain",
     scr: "Capture Screen Target (CardputerZero)",
     optBoth: "Both Screens (Extension + Mini LCD)",
@@ -231,6 +236,10 @@ const I18N = {
     optExt: "Extension Screen Only",
     hud: "Show DeskDive status pill in top status bar",
     save: "Save to CardputerZero",
+    startAgent: "Start Voice Listening",
+    stopAgent: "Stop Listening (LIVE)",
+    agentStarted: "DeskDive voice listening started!",
+    agentStopped: "DeskDive listener stopped.",
     doc: "Run Doctor",
     clr: "Clear Key",
     ready: "READY",
@@ -323,6 +332,9 @@ function render() {
   document.getElementById("clrBtn").style.display = (cur.env_var && cur.key_present) ? "inline-block" : "none";
   document.getElementById("screenSel").value = state.capture_screen || "both";
   document.getElementById("hudChk").checked = state.status_hud !== false;
+  const ab = document.getElementById("agentBtn");
+  ab.textContent = state.agent_running ? t("stopAgent") : t("startAgent");
+  ab.style.borderColor = state.agent_running ? "var(--accent)" : "var(--line)";
 
   const pl = document.getElementById("presetLinks");
   pl.innerHTML = t("presets") + cur.model_presets.map(m =>
@@ -376,6 +388,21 @@ async function clearKey() {
     });
     render();
     showStatus(t("cleared"), true);
+  } catch (e) {
+    showStatus(e.message, false);
+  }
+}
+
+async function toggleAgent() {
+  const want = !(state && state.agent_running);
+  try {
+    state = await api("/api/agent", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: want ? "start" : "stop" }),
+    });
+    render();
+    showStatus(want ? t("agentStarted") : t("agentStopped"), true);
   } catch (e) {
     showStatus(e.message, false);
   }
@@ -578,6 +605,23 @@ class WebSetupServer:
                         summary = parent.store.summary_dict()
                     if parent.on_saved:
                         parent.on_saved(pid)
+                    self._send_json(summary)
+                    return
+
+                if parsed.path == "/api/agent":
+                    act = str(data.get("action") or "").strip().lower()
+                    with parent._lock:
+                        if act == "stop":
+                            parent.store.stop_agent()
+                            summary = parent.store.summary_dict()
+                        else:
+                            ok, err = parent.store.start_agent()
+                            if not ok:
+                                self._send_json({"error": err}, HTTPStatus.BAD_REQUEST)
+                                return
+                            summary = parent.store.summary_dict()
+                    if parent.on_saved:
+                        parent.on_saved(parent.store.active_provider)
                     self._send_json(summary)
                     return
 

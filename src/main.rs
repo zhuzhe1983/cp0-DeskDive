@@ -96,6 +96,9 @@ enum Command {
         /// Hide the HUD. With no display, only conversation is available.
         #[arg(long)]
         headless: bool,
+        /// Keep listening for voice commands even when stdin is closed (background daemon mode).
+        #[arg(long)]
+        daemon: bool,
     },
     /// Check the desktop, audio tools, local workers and model configuration.
     #[command(after_help = examples!("doctor", "doctor --json | jq .", "doctor --config deskdive.example.toml"))]
@@ -473,6 +476,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             prompt,
             text_only,
             headless,
+            daemon,
         } => {
             if config.routing.brain == "disabled" {
                 eprintln!(
@@ -489,7 +493,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 status_hud_override,
             )
             .await?;
-            let result = interactive::run(&control, prompt).await;
+            let result = interactive::run(&control, prompt, daemon).await;
             control.stop().await?;
             result?;
         }
@@ -671,6 +675,7 @@ mod tests {
             prompt: None,
             text_only: false,
             headless: false,
+            daemon: false,
         };
         let bench = Command::Bench {
             output: PathBuf::new(),

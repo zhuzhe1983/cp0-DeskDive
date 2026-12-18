@@ -1,5 +1,6 @@
 use std::{
     io,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::Mutex,
@@ -17,9 +18,17 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Alsa,
+    PipeWire,
+}
+
 pub struct LinuxAudio {
     arecord: PathBuf,
     aplay: PathBuf,
+    backend: Backend,
+    runtime_dir: Option<PathBuf>,
     output: Mutex<Output>,
 }
 
@@ -44,8 +53,37 @@ impl Default for LinuxAudio {
     }
 }
 
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let fallback = PathBuf::from("/usr/bin").join(name);
+    fallback.is_file().then_some(fallback)
+}
+
+fn pipewire_runtime_dir() -> Option<PathBuf> {
+    let rt = crate::desktop::cp0::runtime_dir_path();
+    let sock = rt.join("pipewire-0");
+    UnixStream::connect(&sock).ok().map(|_| rt)
+}
+
 impl LinuxAudio {
     pub fn new() -> Self {
+        if let (Some(pw_cat), Some(rt)) = (find_in_path("pw-cat"), pipewire_runtime_dir()) {
+            tracing::info!("Linux audio using PipeWire via {}", pw_cat.display());
+            return Self {
+                arecord: pw_cat.clone(),
+                aplay: pw_cat,
+                backend: Backend::PipeWire,
+                runtime_dir: Some(rt),
+                output: Mutex::default(),
+            };
+        }
         Self::with_programs("arecord", "aplay")
     }
 
@@ -54,6 +92,8 @@ impl LinuxAudio {
         Self {
             arecord: arecord.into(),
             aplay: aplay.into(),
+            backend: Backend::Alsa,
+            runtime_dir: None,
             output: Mutex::default(),
         }
     }
@@ -84,8 +124,10 @@ impl AudioBackend for LinuxAudio {
     fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
         let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
         let program = self.arecord.clone();
+        let backend = self.backend;
+        let runtime_dir = self.runtime_dir.clone();
         tokio::spawn(async move {
-            if let Err(error) = capture(&program, &tx).await {
+            if let Err(error) = capture(&program, backend, runtime_dir.as_deref(), &tx).await {
                 let _ = tx.send(Err(error)).await;
             }
         });
@@ -102,7 +144,12 @@ impl AudioBackend for LinuxAudio {
                         return Ok(());
                     }
                     let Some(active) = &output.current else {
-                        output.current = Some(Arc::new(Session::start(&self.aplay, pcm)?));
+                        output.current = Some(Arc::new(Session::start(
+                            &self.aplay,
+                            self.backend,
+                            self.runtime_dir.as_deref(),
+                            pcm,
+                        )?));
                         return Ok(());
                     };
                     active.clone()
@@ -146,10 +193,38 @@ impl AudioBackend for LinuxAudio {
     }
 }
 
-fn command(program: &Path, rate: &str) -> Command {
+fn command(
+    program: &Path,
+    backend: Backend,
+    runtime_dir: Option<&Path>,
+    recording: bool,
+    rate: &str,
+) -> Command {
     let mut cmd = Command::new(program);
-    cmd.args(["-f", "S16_LE", "-r", rate, "-c", "1", "-t", "raw"])
-        .stdin(Stdio::null())
+    match backend {
+        Backend::Alsa => {
+            cmd.args(["-f", "S16_LE", "-r", rate, "-c", "1", "-t", "raw"]);
+        }
+        Backend::PipeWire => {
+            cmd.args([
+                if recording { "--record" } else { "--playback" },
+                "--rate",
+                rate,
+                "--channels",
+                "1",
+                "--format",
+                "s16",
+                "--raw",
+                "--latency",
+                if recording { "20ms" } else { "40ms" },
+                "-",
+            ]);
+            if let Some(rt) = runtime_dir {
+                cmd.env("XDG_RUNTIME_DIR", rt);
+            }
+        }
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -170,16 +245,21 @@ fn check_exit(status: ExitStatus) -> io::Result<()> {
 
 async fn capture(
     program: &Path,
+    backend: Backend,
+    runtime_dir: Option<&Path>,
     tx: &mpsc::Sender<Result<Pcm, AudioError>>,
 ) -> Result<(), AudioError> {
-    let mut child = command(program, "16000")
+    let mut child = command(program, backend, runtime_dir, true, "16000")
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|err| unavailable(program, err))?;
+    // Skip ~280 ms of initial ADC wake-up transient on PipeWire codecs (e.g. ES8389 on CardputerZero)
+    // so waking the microphone never false-triggers voice activity detection.
+    let warmup_frames = if backend == Backend::PipeWire { 14 } else { 0 };
     // Dropping a capture stream must also interrupt a read from a silent device.
     let result = tokio::select! {
         _ = tx.closed() => Ok(()),
-        result = read_frames(&mut child, tx) => {
+        result = read_frames(&mut child, warmup_frames, tx) => {
             result.map_err(|err| AudioError::Capture(err.to_string()))
         }
     };
@@ -191,6 +271,7 @@ async fn capture(
 
 async fn read_frames(
     child: &mut Child,
+    mut skip_frames: usize,
     tx: &mpsc::Sender<Result<Pcm, AudioError>>,
 ) -> io::Result<()> {
     let mut stdout = child.stdout.take().unwrap();
@@ -201,15 +282,19 @@ async fn read_frames(
         filled += read;
         if filled == frame.len() || read == 0 {
             if filled >= 2 {
-                let samples = frame[..filled]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|bytes| i16::from_le_bytes(*bytes))
-                    .collect();
-                tx.send(Ok(samples))
-                    .await
-                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                if skip_frames > 0 {
+                    skip_frames -= 1;
+                } else {
+                    let samples = frame[..filled]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|bytes| i16::from_le_bytes(*bytes))
+                        .collect();
+                    tx.send(Ok(samples))
+                        .await
+                        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                }
             }
             if read == 0 {
                 if !filled.is_multiple_of(2) {
@@ -223,8 +308,13 @@ async fn read_frames(
 }
 
 impl Session {
-    fn start(program: &Path, first: Pcm) -> Result<Self, AudioError> {
-        let mut child = command(program, "24000")
+    fn start(
+        program: &Path,
+        backend: Backend,
+        runtime_dir: Option<&Path>,
+        first: Pcm,
+    ) -> Result<Self, AudioError> {
+        let mut child = command(program, backend, runtime_dir, false, "24000")
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|err| unavailable(program, err))?;

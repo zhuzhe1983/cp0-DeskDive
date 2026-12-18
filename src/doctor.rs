@@ -519,13 +519,21 @@ pub async fn run(
         report.check("Desktop", false, e.to_string(), DISPLAY_FIX);
     }
     #[cfg(target_os = "linux")]
-    for program in ["arecord", "aplay"] {
+    {
         report.check(
-            program,
-            executable(Command::new(program).arg("--version")).await,
-            "voice audio tool",
-            "sudo apt-get install alsa-utils",
+            "pw-cat",
+            executable(Command::new("pw-cat").arg("--version")).await,
+            "PipeWire voice audio tool",
+            "sudo apt-get install pipewire-audio-client-libraries",
         );
+        for program in ["arecord", "aplay"] {
+            report.check(
+                program,
+                executable(Command::new(program).arg("--version")).await,
+                "voice audio tool",
+                "sudo apt-get install alsa-utils",
+            );
+        }
     }
     worker(
         &mut report,
