@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=DeskDive
+Comment=Native Rust AI desktop control agent with guided LLM API key setup
+Exec=/usr/share/APPLaunch/bin/deskdive-gui
+Path=/usr/share/APPLaunch
+Terminal=false
+Icon=share/images/deskdive.png
+Type=Application
+Categories=AI;Development;

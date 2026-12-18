@@ -1,5 +1,7 @@
 # Rust build artifacts
 /target/
+/build/
+/dist/
 **/*.rs.bk
 
 # Environment and credentials
