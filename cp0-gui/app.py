@@ -1062,8 +1062,9 @@ class DeskDiveApp:
             top_txt = f"{spec.name} · {ps.model}"
             draw.text((12, 29), T.truncate_text(draw, top_txt, f_top, T.W - 30), font=f_top, fill=T.TEXT)
             if live:
-                sub_txt = self.t("home_agent_live_sub")
-                draw.text((12, 45), T.truncate_text(draw, sub_txt, f_sub, T.W - 30), font=f_sub, fill=T.ACCENT_HI)
+                reply = self.store.agent_last_reply()
+                sub_txt = reply if reply else self.t("home_agent_live_sub")
+                draw.text((12, 45), T.truncate_text(draw, sub_txt, f_sub, T.W - 30), font=f_sub, fill=T.GREEN if reply else T.ACCENT_HI)
             else:
                 if spec.env_var:
                     mk = self.store.masked_key(pid)
@@ -1445,6 +1446,8 @@ class DeskDiveApp:
     # -- Main event loop -----------------------------------------------------
     def run(self) -> None:
         assert self.fb is not None
+        last_agent_poll = 0.0
+        last_agent_sig: tuple[bool, str] | None = None
         try:
             while self.running:
                 now = time.monotonic()
@@ -1453,6 +1456,12 @@ class DeskDiveApp:
                         self.handle_action(act)
                     if not self.running:
                         break
+                    if self.screen == "hub" and self.hub_tab == 0 and now - last_agent_poll >= 1.0:
+                        last_agent_poll = now
+                        sig = (self.store.is_agent_running(), self.store.agent_last_reply())
+                        if last_agent_sig is not None and sig != last_agent_sig:
+                            self._dirty = True
+                        last_agent_sig = sig
                     if self.toast_msg and now >= self.toast_until:
                         self.toast_msg = ""
                         self._dirty = True

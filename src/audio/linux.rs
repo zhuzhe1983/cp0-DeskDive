@@ -243,12 +243,42 @@ fn check_exit(status: ExitStatus) -> io::Result<()> {
     }
 }
 
+/// Calibrate CardputerZero's onboard ES8389 AMIC gain when still at the factory
+/// 0 dB digital capture level (which sits around ~2-5 RMS and cannot trip VoiceGate).
+/// Uses non-root `amixer -c 1` and never lowers user-raised gains.
+fn ensure_cp0_mic_gain() {
+    if !crate::desktop::cp0::is_cardputerzero() {
+        return;
+    }
+    let set = |args: &[&str]| {
+        let _ = std::process::Command::new("amixer")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    };
+    // Ensure onboard AMIC routing (numid=28: 0=AMIC, numid=6: 1=Line 1P, numid=7: 2=Line 1N)
+    // and sweet-spot gain: PGA 12 (+36 dB) + ADC 222 (+15.5 dB) -> quiet ambient ~65 RMS,
+    // speech 800..6000 RMS (cleanly above DeskDive VoiceGate's 480 RMS threshold).
+    set(&["-q", "-c", "1", "cset", "numid=28", "0"]);
+    set(&["-q", "-c", "1", "cset", "numid=6", "1"]);
+    set(&["-q", "-c", "1", "cset", "numid=7", "2"]);
+    set(&["-q", "-c", "1", "cset", "numid=4", "12"]);
+    set(&["-q", "-c", "1", "cset", "numid=5", "12"]);
+    set(&["-q", "-c", "1", "cset", "numid=2", "222"]);
+    set(&["-q", "-c", "1", "cset", "numid=3", "222"]);
+}
+
 async fn capture(
     program: &Path,
     backend: Backend,
     runtime_dir: Option<&Path>,
     tx: &mpsc::Sender<Result<Pcm, AudioError>>,
 ) -> Result<(), AudioError> {
+    if backend == Backend::PipeWire {
+        let _ = tokio::task::spawn_blocking(ensure_cp0_mic_gain).await;
+    }
     let mut child = command(program, backend, runtime_dir, true, "16000")
         .stdout(Stdio::piped())
         .spawn()

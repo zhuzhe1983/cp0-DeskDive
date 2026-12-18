@@ -78,8 +78,8 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         short_name="OpenAI",
         adapter="openai-compat",
         env_var="OPENAI_API_KEY",
-        default_model="gpt-4o-mini",
-        model_presets=("gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"),
+        default_model="gpt-5.4-mini",
+        model_presets=("gpt-5.4-mini", "gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"),
         default_endpoint="https://api.openai.com/v1",
         key_hint="sk-...",
         key_url="https://platform.openai.com/api-keys",
@@ -849,6 +849,24 @@ class DeskDiveStore:
             return lines[-1] if lines else ""
         except OSError:
             return ""
+
+    def agent_last_reply(self) -> str:
+        if not self.agent_log_path.is_file():
+            return ""
+        skip = {"Ready", "Listening", "Running", "Paused", "Editing", "Reviewing", "Terminated"}
+        try:
+            lines = [
+                ln.strip()
+                for ln in self.agent_log_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if ln.strip()
+            ]
+            for ln in reversed(lines):
+                if ln in skip or ln.startswith("Type a command,") or ln.startswith("WARN ") or ln.startswith("INFO "):
+                    continue
+                return ln
+        except OSError:
+            pass
+        return ""
 
     def stop_agent(self) -> bool:
         pid = self.agent_pid()
