@@ -184,13 +184,16 @@ pub(super) fn parse_cp0(phrase: &str) -> Option<Update> {
                 "Go back on CardputerZero mini screen with Esc",
             ));
         }
-        // Hold Esc 3s force home
+        // Hold Esc 3s return to APPLaunch app menu list
         "返回主页" | "回主页" | "回到主页" | "回到主界面" | "回桌面" | "返回主頁" | "回主頁"
-        | "回到主頁" | "go home" => {
+        | "回到主頁" | "返回菜单列表" | "回到菜单列表" | "返回应用列表" | "回到应用列表"
+        | "回应用列表" | "返回菜单" | "长按esc" | "长按返回" | "返回菜單列表" | "回到菜單列表"
+        | "返回應用列表" | "回到應用列表" | "回應用列表" | "返回菜單" | "長按esc"
+        | "go home" | "app menu" | "menu list" => {
             return Some(cp0_semantic(
                 "cp0_home",
                 "",
-                "Return to CardputerZero APPLaunch home screen",
+                "Hold Esc for 3s to return to CardputerZero APPLaunch app menu list",
             ));
         }
         // Bottom softkey menu bar shortcuts: keys 4, 5, 6, 7, 8 (slots 1..5 left to right)
@@ -691,14 +694,17 @@ mod tests {
                 "Go back on CardputerZero mini screen with Esc",
             ))
         );
-        assert_eq!(
-            parse_cp0("返回主页"),
-            Some(cp0_semantic(
-                "cp0_home",
-                "",
-                "Return to CardputerZero APPLaunch home screen",
-            ))
-        );
+        for home in ["返回主页", "返回菜单列表", "返回应用列表", "長按esc"] {
+            assert_eq!(
+                parse_cp0(home),
+                Some(cp0_semantic(
+                    "cp0_home",
+                    "",
+                    "Hold Esc for 3s to return to CardputerZero APPLaunch app menu list",
+                )),
+                "{home}"
+            );
+        }
         for (phrase, key) in [
             ("按4", "4"),
             ("底部第一个", "4"),

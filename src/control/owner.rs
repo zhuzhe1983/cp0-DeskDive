@@ -204,7 +204,7 @@ fn describe_update(update: &Update) -> Option<String> {
                 "cp0_lock" => "锁定屏幕 (长按Tab)".into(),
                 "cp0_enter" => "打开应用 (Enter)".into(),
                 "cp0_back" => "返回 (Esc)".into(),
-                "cp0_home" => "返回主页 (长按Esc)".into(),
+                "cp0_home" => "返回菜单列表 (长按Esc 3s)".into(),
                 "cp0_menu" => match t.as_str() {
                     "4" => "底部菜单1 (按键4)".into(),
                     "5" => "底部菜单2 (按键5)".into(),
