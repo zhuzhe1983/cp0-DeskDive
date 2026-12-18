@@ -157,6 +157,16 @@ _HTML_TEMPLATE = """<!doctype html>
       <input id="actChk" type="checkbox" checked> <span id="actTxt">Set as active DeskDive brain</span>
     </label>
 
+    <label id="scrLbl" for="screenSel">Capture Screen (CardputerZero)</label>
+    <select id="screenSel">
+      <option value="both" id="optBoth">Both Screens (Ext + Mini)</option>
+      <option value="mini" id="optMini">Mini LCD Only (320x170)</option>
+      <option value="ext" id="optExt">Extension Screen Only</option>
+    </select>
+    <label class="chk">
+      <input id="hudChk" type="checkbox" checked> <span id="hudTxt">Show DeskDive pill in top status bar</span>
+    </label>
+
     <div class="row">
       <button class="btn btn-primary" id="saveBtn" onclick="saveConfig()">Save to CardputerZero</button>
       <button class="btn btn-sec" id="docBtn" onclick="runDoctor()">Run Doctor</button>
@@ -188,6 +198,11 @@ const I18N = {
     think: "开启低档深度思考 (thinking = true)",
     voice: "开启 Gemini 实时语音通道",
     act: "设为当前默认主力模型",
+    scr: "截屏发送目标 (CardputerZero 双屏)",
+    optBoth: "双屏一起发（扩展屏 + 小屏幕）",
+    optMini: "仅发内置小屏幕 (320×170)",
+    optExt: "仅发扩展屏 (Prokuon / Wayland)",
+    hud: "操作时在屏幕状态栏中间显示 DeskDive 状态栏",
     save: "保存到 CardputerZero",
     doc: "运行环境诊断",
     clr: "清除 Key",
@@ -210,6 +225,11 @@ const I18N = {
     think: "Enable Low Thinking Mode",
     voice: "Enable Live Voice Passthrough",
     act: "Set as active default brain",
+    scr: "Capture Screen Target (CardputerZero)",
+    optBoth: "Both Screens (Extension + Mini LCD)",
+    optMini: "Mini LCD Only (320x170)",
+    optExt: "Extension Screen Only",
+    hud: "Show DeskDive status pill in top status bar",
     save: "Save to CardputerZero",
     doc: "Run Doctor",
     clr: "Clear Key",
@@ -242,6 +262,11 @@ function applyText() {
   document.getElementById("thinkTxt").textContent = t("think");
   document.getElementById("voiceTxt").textContent = t("voice");
   document.getElementById("actTxt").textContent = t("act");
+  document.getElementById("scrLbl").textContent = t("scr");
+  document.getElementById("optBoth").textContent = t("optBoth");
+  document.getElementById("optMini").textContent = t("optMini");
+  document.getElementById("optExt").textContent = t("optExt");
+  document.getElementById("hudTxt").textContent = t("hud");
   document.getElementById("saveBtn").textContent = t("save");
   document.getElementById("docBtn").textContent = t("doc");
   document.getElementById("clrBtn").textContent = t("clr");
@@ -296,6 +321,8 @@ function render() {
   document.getElementById("voiceWrap").style.display = cur.supports_voice ? "flex" : "none";
   document.getElementById("voiceChk").checked = !!cur.voice;
   document.getElementById("clrBtn").style.display = (cur.env_var && cur.key_present) ? "inline-block" : "none";
+  document.getElementById("screenSel").value = state.capture_screen || "both";
+  document.getElementById("hudChk").checked = state.status_hud !== false;
 
   const pl = document.getElementById("presetLinks");
   pl.innerHTML = t("presets") + cur.model_presets.map(m =>
@@ -323,6 +350,8 @@ async function saveConfig() {
     thinking: document.getElementById("thinkChk").checked,
     voice: document.getElementById("voiceChk").checked,
     activate: document.getElementById("actChk").checked,
+    capture_screen: document.getElementById("screenSel").value,
+    status_hud: document.getElementById("hudChk").checked,
   };
   try {
     state = await api("/api/save", {
@@ -523,6 +552,10 @@ class WebSetupServer:
                                 voice=bool(data.get("voice", True)),
                                 activate=bool(data.get("activate", True)),
                             )
+                            if "capture_screen" in data:
+                                parent.store.set_capture_screen(str(data.get("capture_screen") or "both"))
+                            if "status_hud" in data:
+                                parent.store.set_status_hud(bool(data.get("status_hud", True)))
                             parent.last_saved_provider = pid
                             summary = parent.store.summary_dict()
                         if parent.on_saved:

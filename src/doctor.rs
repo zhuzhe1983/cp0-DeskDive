@@ -466,6 +466,8 @@ pub async fn run(
     config: Result<RoutingConfig, super::Error>,
     json: bool,
     hud: overlay::HudOptions,
+    #[cfg(target_os = "linux")] cli_screen: Option<deskdive::desktop::cp0::ScreenMode>,
+    #[cfg(target_os = "linux")] cli_status_hud: Option<bool>,
 ) -> Result<(), super::Error> {
     let mut report = Report::default();
     let config = match config {
@@ -480,6 +482,39 @@ pub async fn run(
             return Err(format!("{error}\n  Fix: {fix}").into());
         }
     };
+    #[cfg(target_os = "linux")]
+    if let Some(fb) = deskdive::desktop::cp0::detect_mini_fb() {
+        let mode = deskdive::desktop::cp0::resolve_screen_mode(cli_screen)
+            .unwrap_or(deskdive::desktop::cp0::ScreenMode::Both);
+        let hud_on = deskdive::desktop::cp0::resolve_status_hud(cli_status_hud);
+        let wl = deskdive::desktop::cp0::discover_wayland_socket();
+        report.check(
+            "CardputerZero mini LCD",
+            true,
+            format!("{} ({}x{} RGB565)", fb.path.display(), fb.width, fb.height),
+            "",
+        );
+        report.check(
+            "CardputerZero screen mode",
+            true,
+            format!(
+                "{} (ext Wayland: {})",
+                mode,
+                wl.as_ref().map(|(_, s)| s.as_str()).unwrap_or("none")
+            ),
+            "",
+        );
+        report.check(
+            "CardputerZero status HUD",
+            true,
+            if hud_on {
+                "enabled (mini fb0 + Wayland layer-shell)"
+            } else {
+                "disabled (--no-status-hud / GUI setting)"
+            },
+            "",
+        );
+    }
     if let Err(e) = display(&mut report, hud).await {
         report.check("Desktop", false, e.to_string(), DISPLAY_FIX);
     }

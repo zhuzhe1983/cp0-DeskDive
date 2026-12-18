@@ -133,6 +133,8 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
 
 PROVIDER_MAP: dict[str, ProviderSpec] = {p.id: p for p in PROVIDERS}
 
+SCREEN_MODES: tuple[str, ...] = ("both", "mini", "ext")
+
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 
 
@@ -222,17 +224,54 @@ def _unix_socket_alive(path: Path) -> bool:
         s.close()
 
 
+def _compositor_env() -> dict[str, str]:
+    """Read WAYLAND_DISPLAY / DISPLAY from a live desktop process (wf-panel-pi / labwc)."""
+    out: dict[str, str] = {}
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return out
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                continue
+            if comm not in ("wf-panel-pi", "labwc"):
+                continue
+            try:
+                raw = (entry / "environ").read_bytes()
+            except OSError:
+                continue
+            for item in raw.split(b"\0"):
+                if b"=" not in item:
+                    continue
+                k, v = item.decode("utf-8", errors="ignore").split("=", 1)
+                if k in ("WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR") and v:
+                    out.setdefault(k, v)
+            if "WAYLAND_DISPLAY" in out:
+                break
+    except OSError:
+        pass
+    return out
+
+
 def detect_display_env() -> dict[str, str]:
     """Build a child-process environment with live Wayland/X11 sockets discovered."""
     env = dict(os.environ)
+    comp = _compositor_env()
     uid = os.getuid()
-    runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    runtime = env.get("XDG_RUNTIME_DIR") or comp.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
     if os.path.isdir(runtime):
         env["XDG_RUNTIME_DIR"] = runtime
 
-    # Discover reachable Wayland display socket if current value is unset or stale.
+    # Discover reachable Wayland display socket (prefer live compositor env over stale sockets).
     cur_wl = env.get("WAYLAND_DISPLAY", "").strip()
-    if not cur_wl or not _unix_socket_alive(Path(runtime) / cur_wl):
+    comp_wl = comp.get("WAYLAND_DISPLAY", "").strip()
+    if comp_wl and _unix_socket_alive(Path(runtime) / comp_wl):
+        env["WAYLAND_DISPLAY"] = comp_wl
+    elif not cur_wl or not _unix_socket_alive(Path(runtime) / cur_wl):
         found_wl = ""
         if os.path.isdir(runtime):
             for name in sorted(os.listdir(runtime)):
@@ -247,6 +286,14 @@ def detect_display_env() -> dict[str, str]:
 
     # Discover reachable X11/XWayland socket if current DISPLAY is unset or stale.
     cur_x = env.get("DISPLAY", "").strip()
+    comp_x = comp.get("DISPLAY", "").strip()
+    if comp_x.startswith(":") and comp_x[1:].split(".")[0].isdigit():
+        num = comp_x[1:].split(".")[0]
+        if _unix_socket_alive(Path(f"/tmp/.X11-unix/X{num}")):
+            env["DISPLAY"] = comp_x
+            if comp.get("XAUTHORITY"):
+                env.setdefault("XAUTHORITY", comp["XAUTHORITY"])
+            cur_x = comp_x
     x_alive = False
     if cur_x.startswith(":"):
         num = cur_x[1:].split(".")[0]
@@ -319,6 +366,8 @@ class DeskDiveStore:
     active_provider: str = "deepseek"
     lang_override: str = ""
     ollama_configured: bool = False
+    capture_screen: str = "both"
+    status_hud: bool = True
     providers: dict[str, ProviderSettings] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -350,6 +399,27 @@ class DeskDiveStore:
         nxt = LANG_ORDER[idx]
         self.set_lang(nxt)
         return nxt
+
+    def set_capture_screen(self, mode: str) -> str:
+        clean = mode.strip().lower()
+        if clean not in SCREEN_MODES:
+            clean = "both"
+        self.capture_screen = clean
+        self.save_gui_state()
+        return self.capture_screen
+
+    def cycle_capture_screen(self, delta: int = 1) -> str:
+        cur = self.capture_screen if self.capture_screen in SCREEN_MODES else "both"
+        idx = (SCREEN_MODES.index(cur) + delta) % len(SCREEN_MODES)
+        return self.set_capture_screen(SCREEN_MODES[idx])
+
+    def set_status_hud(self, enabled: bool) -> bool:
+        self.status_hud = bool(enabled)
+        self.save_gui_state()
+        return self.status_hud
+
+    def toggle_status_hud(self) -> bool:
+        return self.set_status_hud(not self.status_hud)
 
     # -- Load / Save ~/.config/deskdive/env ----------------------------------
     def read_env_map(self) -> dict[str, str]:
@@ -449,6 +519,11 @@ class DeskDiveStore:
                 if isinstance(lo, str):
                     self.lang_override = lo
                 self.ollama_configured = bool(data.get("ollama_configured", False))
+                cs = str(data.get("capture_screen") or "").strip().lower()
+                if cs in SCREEN_MODES:
+                    self.capture_screen = cs
+                if "status_hud" in data:
+                    self.status_hud = bool(data.get("status_hud", True))
                 pdata = data.get("providers", {})
                 if isinstance(pdata, dict):
                     for pid, ps in pdata.items():
@@ -474,6 +549,8 @@ class DeskDiveStore:
             "active_provider": self.active_provider,
             "lang_override": self.lang_override,
             "ollama_configured": self.ollama_configured,
+            "capture_screen": self.capture_screen,
+            "status_hud": self.status_hud,
             "providers": {
                 pid: {
                     "model": ps.model,
@@ -628,9 +705,11 @@ class DeskDiveStore:
 
     def get_mcp_config(self) -> str:
         binary = find_deskdive_binary()
-        cmd = [binary, "mcp", "--print-config"]
+        cmd = [binary, "--screen", self.capture_screen]
+        cmd.append("--status-hud" if self.status_hud else "--no-status-hud")
         if self.toml_path.is_file():
-            cmd = [binary, "--config", str(self.toml_path), "mcp", "--print-config"]
+            cmd.extend(["--config", str(self.toml_path)])
+        cmd.extend(["mcp", "--print-config"])
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
             if proc.returncode == 0 and proc.stdout.strip():
@@ -638,7 +717,16 @@ class DeskDiveStore:
         except Exception:
             pass
         return json.dumps(
-            {"mcp": {"servers": {"deskdive": {"type": "local", "command": [binary, "mcp"]}}}},
+            {
+                "mcp": {
+                    "servers": {
+                        "deskdive": {
+                            "type": "local",
+                            "command": [binary, "mcp", "--screen", self.capture_screen],
+                        }
+                    }
+                }
+            },
             indent=2,
         )
 
@@ -646,7 +734,16 @@ class DeskDiveStore:
         binary = find_deskdive_binary()
         if not self.toml_path.is_file():
             self.save_all()
-        cmd = [binary, "--config", str(self.toml_path), "run", "--text-only"]
+        cmd = [
+            binary,
+            "--config",
+            str(self.toml_path),
+            "--screen",
+            self.capture_screen,
+            "--status-hud" if self.status_hud else "--no-status-hud",
+            "run",
+            "--text-only",
+        ]
         if headless:
             cmd.append("--headless")
         cmd.extend(["--prompt", prompt])
@@ -691,6 +788,8 @@ class DeskDiveStore:
         return {
             "active_provider": self.active_provider,
             "lang": self.lang,
+            "capture_screen": self.capture_screen,
+            "status_hud": self.status_hud,
             "env_path": str(self.env_path),
             "toml_path": str(self.toml_path),
             "providers": items,

@@ -386,12 +386,27 @@ class DeskDiveApp:
 
         threading.Thread(target=_worker, name="deskdive-chat", daemon=True).start()
 
+    def _screen_mode_label(self, mode: str) -> str:
+        return self.t(f"screen_{mode}") if mode in ("both", "mini", "ext") else self.t("screen_both")
+
     # -- Menu data builders --------------------------------------------------
     def _home_items(self) -> list[dict]:
         return [
             {"id": "wizard", "label": self.t("home_wizard"), "val": self.t("home_wizard_val"), "col": T.ACCENT_HI},
             {"id": "qr", "label": self.t("home_qr"), "val": self.t("home_qr_val"), "col": T.GREEN},
             {"id": "chat", "label": self.t("home_chat"), "val": self.t("home_chat_val"), "col": T.CYAN},
+            {
+                "id": "screen",
+                "label": self.t("home_screen"),
+                "val": self._screen_mode_label(self.store.capture_screen),
+                "col": T.CYAN,
+            },
+            {
+                "id": "hud",
+                "label": self.t("home_hud"),
+                "val": self.t("on") if self.store.status_hud else self.t("off"),
+                "col": T.GREEN if self.store.status_hud else T.MUTED,
+            },
             {"id": "doctor", "label": self.t("home_doctor"), "val": self.t("home_doctor_val"), "col": T.AMBER},
             {"id": "lang", "label": self.t("home_lang"), "val": LANG_LABELS[self.lang], "col": T.TEXT},
         ]
@@ -494,9 +509,16 @@ class DeskDiveApp:
                 self.hub_sel[0] = (self.hub_sel[0] + 1) % len(items)
                 self._dirty = True
             elif act.kind == "NAV" and act.value in ("LEFT", "RIGHT"):
-                if items[self.hub_sel[0]]["id"] == "lang":
+                cur_id = items[self.hub_sel[0]]["id"]
+                if cur_id == "lang":
                     nxt = self.store.cycle_lang()
                     self.toast(self.t("toast_lang", name=LANG_LABELS[nxt]))
+                elif cur_id == "screen":
+                    nxt = self.store.cycle_capture_screen(1 if act.value == "RIGHT" else -1)
+                    self.toast(self.t("toast_screen", mode=self._screen_mode_label(nxt)))
+                elif cur_id == "hud":
+                    on = self.store.toggle_status_hud()
+                    self.toast(self.t("toast_hud", state=self.t("on") if on else self.t("off")))
                 else:
                     self.hub_tab = (self.hub_tab + (1 if act.value == "RIGHT" else -1)) % 3
                     if self.hub_tab == 2 and self.doctor_report is None:
@@ -510,6 +532,12 @@ class DeskDiveApp:
                     self.enter_qr_setup(self.store.active_provider, "hub")
                 elif chosen == "chat":
                     self.open_chat()
+                elif chosen == "screen":
+                    nxt = self.store.cycle_capture_screen(1)
+                    self.toast(self.t("toast_screen", mode=self._screen_mode_label(nxt)))
+                elif chosen == "hud":
+                    on = self.store.toggle_status_hud()
+                    self.toast(self.t("toast_hud", state=self.t("on") if on else self.t("off")))
                 elif chosen == "doctor":
                     self.hub_tab = 2
                     self.start_doctor_async()
@@ -1051,13 +1079,15 @@ class DeskDiveApp:
                 return (0, 0)
             if "KEY" in name:
                 return (1, 0 if ok else 1)
-            if name.startswith(("http://", "https://", "wss://", "ws://")):
+            if name.startswith("CardputerZero"):
                 return (2, 0 if ok else 1)
-            if name in ("Display session", "Input injection", "X11 capture", "arecord", "aplay") or name.startswith("Monitor "):
+            if name.startswith(("http://", "https://", "wss://", "ws://")):
                 return (3, 0 if ok else 1)
+            if name in ("Display session", "Input injection", "X11 capture", "arecord", "aplay") or name.startswith("Monitor "):
+                return (4, 0 if ok else 1)
             if name.startswith("engine/") or name == "nvidia-smi":
-                return (5, 0)
-            return (4, 0 if ok else 1)
+                return (6, 0)
+            return (5, 0 if ok else 1)
 
         return sorted(checks, key=_rank)
 

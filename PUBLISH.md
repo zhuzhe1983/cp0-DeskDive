@@ -6,11 +6,11 @@ Portal: <https://dev.cardputer.cc/#/upload>
 
 ## Package
 
-- Debian package path: `dist/deskdive_0.3.0-m5stack1_arm64.deb` (4,083,028 bytes / 3.9 MB)
+- Debian package path: `dist/deskdive_0.3.0-m5stack1_arm64.deb` (4,204,044 bytes / 4.0 MB)
 - Package: `deskdive`
 - Complete Debian version (including revision): `0.3.0-m5stack1`
-- Package SHA-256: `1823793fe94f27b459a7eb2cf7d1622ea21d79b3d8e5e830a3077414d138a293`
-- Native Rust binary SHA-256 (`/usr/bin/deskdive`): `d98cf74849ba7668bd6acb79e267f300830f24e83e08475b09b739678f549a39`
+- Package SHA-256: `81c15cc4093ac1f9fd4491c7515639cc4e5700a9ec2b79babb8a4ede8358a8a1`
+- Native Rust binary SHA-256 (`/usr/bin/deskdive`): `ce5fbba6a721be3fc208cc51cd2de9ce9356304a443bbcdd13c009a33b037d9c`
 - GUI wrapper SHA-256 (`/usr/share/APPLaunch/bin/deskdive-gui`): `ddf574eae342eaa548ce0c8db29796623c4f15766fa6292c3bd3beba06f1d106`
 - Architecture: `arm64`
 - Maintainer: `Zhu Zhe <1917345+zhuzhe1983@users.noreply.github.com>`
@@ -23,7 +23,7 @@ Portal: <https://dev.cardputer.cc/#/upload>
 - Public source repository: <https://github.com/zhuzhe1983/cp0-DeskDive>
 - Upstream project: <https://github.com/lymvista/DeskDive> (`v0.3.0`, `MIT OR Apache-2.0`)
 - Source commit / integration branch: `4adf60f1c0a9c658d990673bb2f913e95f07c3d8` (`main`)
-- Buffer release asset: [deskdive_0.3.0-m5stack1_arm64.deb](https://github.com/zhuzhe1983/packages/releases/download/czdev-buffer/deskdive_0.3.0-m5stack1_arm64.deb) (asset ID `900385098`, size 4,083,028 bytes, GitHub digest `sha256:1823793fe94f27b459a7eb2cf7d1622ea21d79b3d8e5e830a3077414d138a293`)
+- Buffer release asset: [deskdive_0.3.0-m5stack1_arm64.deb](https://github.com/zhuzhe1983/packages/releases/download/czdev-buffer/deskdive_0.3.0-m5stack1_arm64.deb) (asset ID `900943260`, size 4,204,044 bytes, GitHub digest `sha256:81c15cc4093ac1f9fd4491c7515639cc4e5700a9ec2b79babb8a4ede8358a8a1`)
 - Expected GitHub uploader/owner: `zhuzhe1983`
 - Hide uploader email: `true` (GitHub noreply address used in Debian control, git commits, and release manifest)
 
@@ -52,9 +52,9 @@ Portal: <https://dev.cardputer.cc/#/upload>
 ## Device Delivery
 
 - Target device: CardputerZero Debian GNU/Linux 13 (trixie) `aarch64` (`192.168.199.179`, GLIBC 2.41, `/dev/fb0` `panel-mipi-dbid` 320×170 RGB565, `/dev/input/event3` `tca8418c`)
-- Timestamped backup paths on device: `/home/pi/backups/deskdive-20261218-171351`, `/home/pi/backups/deskdive-20261218-172124`, `/home/pi/backups/deskdive-20261218-173412`
-- Previous installed version: none (new application)
-- Verified installed version and checksums: `0.3.0-m5stack1`, `/usr/bin/deskdive` SHA-256 `d98cf74849ba7668bd6acb79e267f300830f24e83e08475b09b739678f549a39`, `/usr/share/APPLaunch/bin/deskdive-gui` SHA-256 `ddf574eae342eaa548ce0c8db29796623c4f15766fa6292c3bd3beba06f1d106`
+- Timestamped backup paths on device: `/home/pi/backups/deskdive-20261218-171351`, `/home/pi/backups/deskdive-20261218-172124`, `/home/pi/backups/deskdive-20261218-173412`, `/home/pi/backups/deskdive-20261218-200152`, `/home/pi/backups/deskdive-20261218-200754`, `/home/pi/backups/deskdive-20261218-200927`
+- Previous installed version: `0.3.0-m5stack1` (initial build)
+- Verified installed version and checksums: `0.3.0-m5stack1`, `/usr/bin/deskdive` SHA-256 `ce5fbba6a721be3fc208cc51cd2de9ce9356304a443bbcdd13c009a33b037d9c`, `/usr/share/APPLaunch/bin/deskdive-gui` SHA-256 `ddf574eae342eaa548ce0c8db29796623c4f15766fa6292c3bd3beba06f1d106`
 - APPLaunch service scope / process UID / active state: `user` / UID `1000` (`pi`) / `active`
 - Real-device verification:
   - Launched directly from `APPLaunch` carousel (with DeskDive icon verified).
@@ -63,7 +63,9 @@ Portal: <https://dev.cardputer.cc/#/upload>
   - Verified on-device keyboard entry with CardputerZero TCA8418 symbol keycodes (`-`, `_`, Shift, Backspace, Tab show/mask toggle).
   - Verified progressive two-stage `deskdive doctor --json` (fast key/routing/endpoint/audio checks + full Wayland/XWayland X11 capture & input injection diagnostics).
   - Verified trilingual UI switching (`English`, `日本語`, `简体中文`) with regional Noto CJK SC/JP & DejaVu Sans & JetBrains Mono rendering (zero missing glyphs).
-  - Verified short `Esc` back navigation and long `Esc` clean exit back to `APPLaunch` with zero lingering processes; removed synthetic test `~/.config/deskdive/` after testing.
+  - Verified dual-screen capture target selector (`--screen mini|ext|both`, GUI Home setting, Web Setup): verified `mini` (320×170 `/dev/fb0`), `ext` (320×240 Wayland `grim`), and `both` (320×414 vertical clamshell composite) via both MCP `desktop_observe` and live OpenAI `gpt-4o-mini` vision.
+  - Verified compact DeskDive top status-bar HUD pill on both screens simultaneously (`/dev/fb0` mini status bar center `x=106..196, y=2..18` and Wayland `zwlr_layer_shell_v1` `Layer::Overlay` `exclusive_zone=-1` `104×18` centered at `y=3..21` above fullscreen Prokuon), with verified capture exclusion and 100% clean pixel restoration on exit.
+  - Verified short `Esc` back navigation and long `Esc` clean exit back to `APPLaunch` with zero lingering processes.
 
 ## Preflight
 

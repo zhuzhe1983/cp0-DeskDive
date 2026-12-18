@@ -9,6 +9,8 @@ use thiserror::Error;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "linux")]
+pub mod cp0;
 mod driver;
 pub mod fake;
 mod geometry;

@@ -58,6 +58,21 @@ struct Cli {
     #[arg(long, global = true)]
     forget_session: bool,
 
+    /// Screen capture target on CardputerZero dual-screen devices (mini, ext, or both).
+    #[cfg(target_os = "linux")]
+    #[arg(long, global = true, value_enum, value_name = "mini|ext|both")]
+    screen: Option<deskdive::desktop::cp0::ScreenMode>,
+
+    /// Enable the compact CardputerZero top status-bar HUD pill.
+    #[cfg(target_os = "linux")]
+    #[arg(long, global = true, conflicts_with = "no_status_hud")]
+    status_hud: bool,
+
+    /// Disable the compact CardputerZero top status-bar HUD pill.
+    #[cfg(target_os = "linux")]
+    #[arg(long, global = true)]
+    no_status_hud: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -138,6 +153,17 @@ impl Cli {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn status_hud_override(&self) -> Option<bool> {
+        if self.status_hud {
+            Some(true)
+        } else if self.no_status_hud {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     #[cfg(any(target_os = "macos", test))]
     fn needs_appkit(&self) -> bool {
         match self.command {
@@ -181,7 +207,21 @@ async fn session(
     headless: bool,
     sound: bool,
     hud: overlay::HudOptions,
+    #[cfg(target_os = "linux")] status_hud_override: Option<bool>,
 ) -> Result<ControlHandle, Error> {
+    #[cfg(target_os = "linux")]
+    let overlay: Arc<dyn Overlay> = {
+        let is_cp0 = deskdive::desktop::cp0::is_cardputerzero();
+        let cp0_hud = deskdive::desktop::cp0::resolve_status_hud(status_hud_override);
+        if cp0_hud && (is_cp0 || status_hud_override == Some(true)) {
+            overlay::cp0::Cp0StatusOverlay::start(true, true)
+        } else if headless || is_cp0 || status_hud_override == Some(false) {
+            Arc::new(overlay::NoopOverlay)
+        } else {
+            overlay::platform_overlay_with_options(hud)?
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
     let overlay: Arc<dyn Overlay> = if headless {
         Arc::new(overlay::NoopOverlay)
     } else {
@@ -291,20 +331,32 @@ fn needs_wayland(outcome: &deskdive::session::Outcome) -> bool {
 /// asking is safe. The decision itself comes from `session::resolve`, which
 /// `platform_desktop`, `doctor` and the overlay share, so it is made once.
 #[cfg(target_os = "linux")]
-fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
+fn linux_desktop(
+    command: &Command,
+    cli_screen: Option<deskdive::desktop::cp0::ScreenMode>,
+) -> Result<Arc<dyn DesktopBackend>, Error> {
+    use deskdive::desktop::cp0::{self, Cp0Desktop, ScreenMode};
     use deskdive::session::{self, Outcome};
     use std::io::IsTerminal;
 
+    let cp0_mode = cp0::resolve_screen_mode(cli_screen);
+    if cp0_mode == Some(ScreenMode::Mini) {
+        tracing::info!("CardputerZero mini-screen capture mode (/dev/fb0 320x170)");
+        return Ok(Arc::new(Cp0Desktop::new(ScreenMode::Mini, None)));
+    }
+
     // These can run without a display, for conversation and tool discovery.
-    let optional_display = matches!(
-        command,
-        Command::Mcp { .. } | Command::Run { headless: true, .. }
-    );
-    let may_ask = may_ask(
-        command,
-        io::stdin().is_terminal(),
-        io::stderr().is_terminal(),
-    );
+    let optional_display = cp0_mode.is_some()
+        || matches!(
+            command,
+            Command::Mcp { .. } | Command::Run { headless: true, .. }
+        );
+    let may_ask = cp0_mode.is_none()
+        && may_ask(
+            command,
+            io::stdin().is_terminal(),
+            io::stderr().is_terminal(),
+        );
 
     let outcome = session::resolve();
     let named = matches!(
@@ -346,26 +398,39 @@ fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
         }
         step => (outcome, named, step),
     };
-    match step {
+    let inner: Option<Arc<dyn DesktopBackend>> = match step {
         Plan::NoDisplay(why) => {
+            if let Some(mode) = cp0_mode {
+                tracing::info!("CardputerZero screen mode '{mode}' ({why}; using built-in capture fallback)");
+                return Ok(Arc::new(Cp0Desktop::new(mode, None)));
+            }
             tracing::warn!("{why}");
             return Ok(Arc::new(headless::NoDisplay));
         }
         Plan::Fail(reason) => return Err(reason.into()),
-        Plan::Connect => {}
-        Plan::Ask(_) | Plan::Assume(..) => unreachable!("a settled session needs no question"),
-    }
-    if let Outcome::Ready { session, how, .. } = &outcome {
-        tracing::info!("{session} session ({how})");
-    }
-    match desktop::platform_desktop() {
-        // The same courtesy once the backend was actually tried: no capture helper, a
-        // compositor that went away, or a build without Wayland.
-        Err(e) if optional_display && !explicit && needs_wayland(&outcome) => {
-            tracing::warn!("{e}. Desktop actions are unavailable.");
-            Ok(Arc::new(headless::NoDisplay))
+        Plan::Connect => {
+            if let Outcome::Ready { session, how, .. } = &outcome {
+                tracing::info!("{session} session ({how})");
+            }
+            match desktop::platform_desktop() {
+                Err(e) if cp0_mode.is_some() => {
+                    tracing::warn!("{e}. Using CardputerZero fallback capture.");
+                    None
+                }
+                Err(e) if optional_display && !explicit && needs_wayland(&outcome) => {
+                    tracing::warn!("{e}. Desktop actions are unavailable.");
+                    return Ok(Arc::new(headless::NoDisplay));
+                }
+                other => Some(other?),
+            }
         }
-        other => Ok(other?),
+        Plan::Ask(_) | Plan::Assume(..) => unreachable!("a settled session needs no question"),
+    };
+    if let Some(mode) = cp0_mode {
+        tracing::info!("CardputerZero dual-screen capture mode: {mode}");
+        Ok(Arc::new(Cp0Desktop::new(mode, inner)))
+    } else {
+        Ok(inner.unwrap_or_else(|| Arc::new(headless::NoDisplay)))
     }
 }
 
@@ -389,12 +454,17 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         return Ok(());
     }
     if let Command::Doctor { json } = cli.command {
+        #[cfg(target_os = "linux")]
+        return doctor::run(cli.routes(), json, cli.hud_options(), cli.screen, cli.status_hud_override()).await;
+        #[cfg(not(target_os = "linux"))]
         return doctor::run(cli.routes(), json, cli.hud_options()).await;
     }
     let config = cli.routes()?;
     let models = routing::build_models(&config)?;
     #[cfg(target_os = "linux")]
-    let desktop = linux_desktop(&cli.command)?;
+    let status_hud_override = cli.status_hud_override();
+    #[cfg(target_os = "linux")]
+    let desktop = linux_desktop(&cli.command, cli.screen)?;
     #[cfg(not(target_os = "linux"))]
     let desktop = desktop::platform_desktop()?;
     let hud = cli.hud_options();
@@ -409,14 +479,34 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                     "No brain selected. Set DEEPSEEK_API_KEY or GEMINI_API_KEY, or choose a profile with --config."
                 );
             }
-            let control = session(desktop, models, headless, !text_only, hud).await?;
+            let control = session(
+                desktop,
+                models,
+                headless,
+                !text_only,
+                hud,
+                #[cfg(target_os = "linux")]
+                status_hud_override,
+            )
+            .await?;
             let result = interactive::run(&control, prompt).await;
             control.stop().await?;
             result?;
         }
         Command::Bench { output, gui, json } => {
             let control = if gui {
-                Some(session(desktop.clone(), models.clone(), false, false, hud).await?)
+                Some(
+                    session(
+                        desktop.clone(),
+                        models.clone(),
+                        false,
+                        false,
+                        hud,
+                        #[cfg(target_os = "linux")]
+                        status_hud_override,
+                    )
+                    .await?,
+                )
             } else {
                 None
             };
@@ -436,7 +526,16 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         }
         Command::Mcp { headless, .. } => {
             let headless = headless || !desktop.capabilities().capture;
-            let control = session(desktop, models, headless, false, hud).await?;
+            let control = session(
+                desktop,
+                models,
+                headless,
+                false,
+                hud,
+                #[cfg(target_os = "linux")]
+                status_hud_override,
+            )
+            .await?;
             tracing::info!("MCP ready on standard I/O");
             let result = mcp::serve_stdio(control.clone()).await;
             control.stop().await?;
@@ -482,6 +581,16 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
         #[cfg(target_os = "linux")]
         if let Some(session) = cli.session {
             command.extend([PathBuf::from("--session"), PathBuf::from(session.id())]);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(screen) = cli.screen {
+            command.extend([PathBuf::from("--screen"), PathBuf::from(screen.id())]);
+        }
+        #[cfg(target_os = "linux")]
+        if cli.status_hud {
+            command.push(PathBuf::from("--status-hud"));
+        } else if cli.no_status_hud {
+            command.push(PathBuf::from("--no-status-hud"));
         }
         if let Some(file) = cli.config {
             command.extend([PathBuf::from("--config"), std::path::absolute(file)?]);
