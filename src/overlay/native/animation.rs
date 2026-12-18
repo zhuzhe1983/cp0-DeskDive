@@ -66,7 +66,7 @@ impl Animation {
             return;
         }
         match cue.kind {
-            HudCueKind::Partial(_) => {}
+            HudCueKind::Partial(_) | HudCueKind::Action(_) => {}
             HudCueKind::Phase(p) => {
                 self.phase = Some((p, cue.at));
                 if p != HudPhase::Dragging {

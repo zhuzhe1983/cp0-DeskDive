@@ -129,6 +129,70 @@ pub(super) struct Owner {
     playback: Option<BoxFuture<'static, Result<(), AudioError>>>,
 }
 
+fn format_target(target: &crate::models::Target) -> String {
+    match target {
+        crate::models::Target::Query(q) => q.split_whitespace().collect::<Vec<_>>().join(" "),
+        crate::models::Target::Point(p) => {
+            format!("({:.0}%,{:.0}%)", p.x * 100.0, p.y * 100.0)
+        }
+    }
+}
+
+fn describe_update(update: &Update) -> Option<String> {
+    let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    match update {
+        Update::Ready(Action::Click {
+            target,
+            button,
+            count,
+        }) => {
+            let verb = if *count >= 2 {
+                "双击"
+            } else {
+                match button {
+                    MouseButton::Right => "右键",
+                    MouseButton::Middle => "中键",
+                    MouseButton::Left => "点击",
+                }
+            };
+            Some(format!("{verb} {}", format_target(target)))
+        }
+        Update::Ready(Action::Move { target }) => Some(format!("移动 {}", format_target(target))),
+        Update::Ready(Action::Drag { from, to }) => {
+            Some(format!("拖拽 {} → {}", format_target(from), format_target(to)))
+        }
+        Update::Ready(Action::Scroll { delta, .. }) => {
+            Some(if *delta < 0 { "向下滚动" } else { "向上滚动" }.into())
+        }
+        Update::Ready(Action::Key { chord }) if !chord.is_empty() => {
+            Some(format!("按键 {}", chord.join("+")))
+        }
+        Update::Ready(Action::Text(text)) => {
+            let clean = collapse(text);
+            (!clean.is_empty()).then(|| format!("输入 {clean}"))
+        }
+        Update::Ready(Action::Wait(delay)) => Some(if delay.as_millis() >= 1000 {
+            format!("等待 {:.1}s", delay.as_secs_f32())
+        } else {
+            format!("等待 {}ms", delay.as_millis())
+        }),
+        Update::SemanticAction { intent, target, .. } => {
+            let t = collapse(target);
+            let label = match intent.to_ascii_lowercase().as_str() {
+                "open_url" => format!("打开 {t}"),
+                "launch_app" => format!("启动 {t}"),
+                "focus_window" => format!("切换 {t}"),
+                "clipboard_paste" if t.is_empty() => "粘贴".into(),
+                "clipboard_paste" => format!("粘贴 {t}"),
+                _ if t.is_empty() => collapse(intent),
+                _ => format!("{} {t}", collapse(intent)),
+            };
+            (!label.is_empty()).then_some(label)
+        }
+        _ => None,
+    }
+}
+
 impl Owner {
     pub(super) fn new(
         config: ControlConfig,
@@ -771,6 +835,7 @@ impl Owner {
         let presentation = (entering || instant).then(|| (self.scene(), self.hud_context()));
         let cues = self.feedback();
         let fragment = matches!(update, Update::Begin(_) | Update::Delta(_));
+        let action_summary = (!fragment).then(|| describe_update(&update)).flatten();
         let ack = self.ack();
         self.active_command = reply.command_id.clone();
         self.job = Some(Box::pin(async move {
@@ -780,6 +845,10 @@ impl Owner {
                 }
                 if fragment {
                     return Ok(ack);
+                }
+                if let Some(summary) = action_summary {
+                    tracing::info!(target: "deskdive::voice", "[action] {summary}");
+                    cues.send(HudCueKind::Action(summary));
                 }
                 ActionFeedback::attach(&mut work, cues.clone());
                 if instant {

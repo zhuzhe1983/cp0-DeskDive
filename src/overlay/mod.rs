@@ -162,6 +162,7 @@ pub struct HudCue {
 pub enum HudCueKind {
     Partial(String),
     Phase(HudPhase),
+    Action(String),
     Target(HudTarget),
     Drag { from: (i32, i32), to: (i32, i32) },
     Click { at: (i32, i32) },

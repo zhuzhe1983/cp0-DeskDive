@@ -251,7 +251,7 @@ fn ensure_cp0_mic_gain() {
         return;
     }
     let set = |args: &[&str]| {
-        for _ in 0..3 {
+        for _ in 0..5 {
             if let Ok(status) = std::process::Command::new("amixer")
                 .args(args)
                 .stdin(Stdio::null())
@@ -262,7 +262,7 @@ fn ensure_cp0_mic_gain() {
             {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(35));
         }
     };
     // Ensure onboard AMIC routing (numid=28: 0=AMIC, numid=6: 1=Line 1P, numid=7: 2=Line 1N)
@@ -278,7 +278,7 @@ fn ensure_cp0_mic_gain() {
     set(&["-q", "-c", "1", "cset", "numid=3", "216"]);
 }
 
-async fn capture(
+async fn capture_once(
     program: &Path,
     backend: Backend,
     runtime_dir: Option<&Path>,
@@ -290,9 +290,12 @@ async fn capture(
         .map_err(|err| unavailable(program, err))?;
     if backend == Backend::PipeWire {
         // Apply ES8389 mic gain *after* PipeWire connects the capture node so WirePlumber
-        // does not overwrite ADCL back to 135 (-28 dB).
+        // does not overwrite ADCL back to 135 (-28 dB). A second delayed pass covers heavy
+        // system load or transient I2C-1 bus errors during stream negotiation.
         tokio::spawn(async {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = tokio::task::spawn_blocking(ensure_cp0_mic_gain).await;
+            tokio::time::sleep(Duration::from_millis(650)).await;
             let _ = tokio::task::spawn_blocking(ensure_cp0_mic_gain).await;
         });
     }
@@ -310,6 +313,70 @@ async fn capture(
         let _ = child.kill().await;
     }
     result
+}
+
+async fn capture(
+    program: &Path,
+    backend: Backend,
+    runtime_dir: Option<&Path>,
+    tx: &mpsc::Sender<Result<Pcm, AudioError>>,
+) -> Result<(), AudioError> {
+    if backend != Backend::PipeWire {
+        return capture_once(program, backend, runtime_dir, tx).await;
+    }
+    let mut consecutive_failures = 0u32;
+    loop {
+        let started = std::time::Instant::now();
+        match capture_once(program, backend, runtime_dir, tx).await {
+            Ok(()) if tx.is_closed() => return Ok(()),
+            Ok(()) => {
+                // Unexpected clean EOF while still listening (e.g., PipeWire daemon reload).
+                if started.elapsed() >= Duration::from_secs(5) {
+                    consecutive_failures = 0;
+                }
+                consecutive_failures += 1;
+                if consecutive_failures > 15 {
+                    return Ok(());
+                }
+                tracing::warn!(
+                    "PipeWire capture stream ended unexpectedly; reconnecting (attempt {consecutive_failures}/15)"
+                );
+            }
+            Err(err) => {
+                if tx.is_closed() {
+                    return Ok(());
+                }
+                if started.elapsed() >= Duration::from_secs(5) {
+                    consecutive_failures = 0;
+                }
+                consecutive_failures += 1;
+                if consecutive_failures > 15 {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    "PipeWire capture interrupted ({err}); reconnecting (attempt {consecutive_failures}/15)"
+                );
+            }
+        }
+        let backoff = Duration::from_millis((500 * u64::from(consecutive_failures)).min(3000));
+        tokio::select! {
+            _ = tx.closed() => return Ok(()),
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        // Wait briefly for PipeWire socket if systemd just restarted pipewire.service.
+        for _ in 0..10 {
+            if tx.is_closed() {
+                return Ok(());
+            }
+            if pipewire_runtime_dir().is_some() {
+                break;
+            }
+            tokio::select! {
+                _ = tx.closed() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+            }
+        }
+    }
 }
 
 async fn read_frames(

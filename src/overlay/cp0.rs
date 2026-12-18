@@ -1,16 +1,22 @@
-//! Compact CardputerZero top-status-bar DeskDive HUD pill.
+//! CardputerZero floating DeskDive HUD overlay.
 //!
-//! Renders DeskDive's signature dark capsule + animated glowing status orb +
-//! live phase label centered inside the top status bar of:
-//!   1. The built-in 320x170 mini LCD (`/dev/fb0`, centered at x=106..196, y=2..18,
-//!      right between the `ZERO` mark and the Wi-Fi/clock cluster).
-//!   2. The Wayland extension display (`zwlr_layer_shell_v1` `Layer::Overlay`,
-//!      104x18 centered at y=3..21, floating above fullscreen apps like Prokuon).
+//! Renders a crisp, DeskDive-style 2-row floating status card docked top-center
+//! on both CardputerZero screens:
+//!   1. Built-in 320x170 mini LCD (`/dev/fb0`, 288x44 at x=16..304, y=2..46)
+//!      with live pixel backup/restore so app repaints are preserved cleanly.
+//!   2. Wayland extension display (`zwlr_layer_shell_v1` `Layer::Overlay`,
+//!      296x52 centered at y=4..56, click-through above fullscreen apps).
+//!
+//! Row 1 displays the animated glowing status orb, current DeskDive phase/state,
+//! and voice context. Row 2 displays a high-contrast command tray showing the
+//! **last executed command** (or live voice transcript) using `cosmic-text` with
+//! full CJK + Latin system font support.
 //!
 //! Both surfaces honor `hide_for_capture()` / `restore_after_capture()` with
-//! synchronous acknowledgements so screenshots sent to the LLM never include the
-//! status pill, and cleanly restore the underlying screen on exit.
+//! synchronous acknowledgements so screenshots sent to the LLM never include
+//! the HUD, and cleanly restore the underlying screen on exit.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -20,6 +26,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant as StdInstant};
 
+use cosmic_text::{
+    Align, Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics,
+    Shaping, SwashCache, Weight, Wrap,
+};
 use futures::{FutureExt, StreamExt, stream};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use tokio::sync::oneshot;
@@ -27,91 +37,111 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::desktop::cp0::{FbInfo, detect_mini_fb};
 
-const MINI_PILL_X: usize = 106;
-const MINI_PILL_Y: usize = 2;
-const MINI_PILL_W: u32 = 90;
-const MINI_PILL_H: u32 = 16;
+const MINI_HUD_X: usize = 16;
+const MINI_HUD_Y: usize = 2;
+const MINI_HUD_W: u32 = 288;
+const MINI_HUD_H: u32 = 44;
 
-const EXT_PILL_W: u32 = 104;
-const EXT_PILL_H: u32 = 18;
-const EXT_PILL_TOP_MARGIN: i32 = 3;
+const EXT_HUD_W: u32 = 296;
+const EXT_HUD_H: u32 = 52;
+const EXT_HUD_TOP_MARGIN: i32 = 4;
 
-const ANIM_TICK: Duration = Duration::from_millis(90);
+const ANIM_TICK: Duration = Duration::from_millis(100);
+const IDLE_PLACEHOLDER: &str = "等待语音或指令...";
 
-/// Crisp 5x7 uppercase bitmap glyphs (5 columns, MSB=top bit 0..6? Stored as 7 rows of 5 bits).
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
-        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x10, 0x1E, 0x01, 0x01, 0x1E],
-        '6' => [0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
-        _ => [0x00; 7],
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HudDisplayState {
+    pub last_user_cmd: Option<String>,
+    pub last_action: Option<String>,
+    pub live_partial: Option<String>,
+    pub last_cmd_generation: u64,
+}
+
+impl HudDisplayState {
+    fn on_present(&mut self, generation_id: u64, state: &PillState, command: Option<String>) {
+        if *state != PillState::Listening {
+            self.live_partial = None;
+        }
+        if let Some(cmd) = command.and_then(|c| clean_line(&c)) {
+            let is_new_turn =
+                generation_id != self.last_cmd_generation || self.last_user_cmd.as_deref() != Some(&cmd);
+            self.last_user_cmd = Some(cmd);
+            if is_new_turn {
+                self.last_cmd_generation = generation_id;
+                self.last_action = None;
+            }
+        }
+        if let PillState::Reviewing(prompt) = state
+            && let Some(summary) = clean_line(&prompt.summary)
+        {
+            self.last_action = Some(format!("待确认: {summary}"));
+        }
+    }
+
+    fn on_action(&mut self, action: String) {
+        if let Some(clean) = clean_line(&action) {
+            self.last_action = Some(clean);
+        }
+    }
+
+    fn on_partial(&mut self, text: String) {
+        self.live_partial = clean_line(&text);
+    }
+
+    /// Returns `(primary_command_line, is_muted, top_right_meta_line)`.
+    fn resolve_lines(&self, state: &PillState) -> (String, bool, String) {
+        if *state == PillState::Listening
+            && let Some(partial) = &self.live_partial
+        {
+            return (format!("识别中: {partial}"), false, "DeskDive".into());
+        }
+        if let Some(action) = &self.last_action {
+            let meta = match &self.last_user_cmd {
+                Some(user) if user != action => format!("语音: {user}"),
+                _ => "DeskDive".into(),
+            };
+            return (action.clone(), false, meta);
+        }
+        if let Some(user) = &self.last_user_cmd {
+            return (user.clone(), false, "DeskDive".into());
+        }
+        (IDLE_PLACEHOLDER.into(), true, "DeskDive".into())
     }
 }
 
-fn pill_label(state: &PillState, phase: Option<HudPhase>) -> &'static str {
+fn clean_line(raw: &str) -> Option<String> {
+    let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!joined.is_empty()).then_some(joined)
+}
+
+fn status_label(state: &PillState, phase: Option<HudPhase>) -> &'static str {
     match state {
-        PillState::Ready => "DESKDIVE",
-        PillState::Listening => "DD VOICE",
-        PillState::Editing => "DD INPUT",
-        PillState::Paused => "DD PAUSE",
-        PillState::Reviewing(_) => "DD CHECK",
-        PillState::Terminated => "DD STOP",
+        PillState::Ready => "待机中",
+        PillState::Listening => "监听中",
+        PillState::Editing => "输入指令",
+        PillState::Paused => "已暂停",
+        PillState::Reviewing(_) => "待确认",
+        PillState::Terminated => "已停止",
         PillState::Running => match phase {
-            Some(HudPhase::Locating) => "DD LOOK",
-            Some(HudPhase::Moving) => "DD MOVE",
-            Some(HudPhase::Clicking) => "DD CLICK",
-            Some(HudPhase::Dragging) => "DD DRAG",
-            Some(HudPhase::Scrolling) => "DD SCROLL",
-            Some(HudPhase::Typing) => "DD TYPE",
-            Some(HudPhase::Checking) => "DD CHECK",
-            Some(HudPhase::Thinking) | None => "DD THINK",
+            Some(HudPhase::Locating) => "定位中",
+            Some(HudPhase::Moving) => "移动中",
+            Some(HudPhase::Clicking) => "点击中",
+            Some(HudPhase::Dragging) => "拖拽中",
+            Some(HudPhase::Scrolling) => "滚动中",
+            Some(HudPhase::Typing) => "输入中",
+            Some(HudPhase::Checking) => "检查中",
+            Some(HudPhase::Thinking) | None => "思考中",
         },
     }
 }
 
 fn orb_rgb(state: &PillState) -> (u8, u8, u8) {
     match state {
-        PillState::Running => (34, 197, 94),                   // DeskDive emerald green
+        PillState::Running => (34, 197, 94),                        // DeskDive emerald green
         PillState::Listening | PillState::Editing => (217, 78, 40), // DeskDive orange
         PillState::Reviewing(_) | PillState::Paused => (229, 154, 43), // Amber
-        PillState::Ready => (214, 211, 203),                   // Silver ink
-        PillState::Terminated => (113, 117, 126),              // Muted gray
+        PillState::Ready => (214, 211, 203),                        // Silver ink
+        PillState::Terminated => (113, 117, 126),                   // Muted gray
     }
 }
 
@@ -123,6 +153,9 @@ fn is_animated(state: &PillState) -> bool {
 }
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
     let r = r.min(w * 0.5).min(h * 0.5);
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
@@ -138,132 +171,411 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia
     pb.finish()
 }
 
-/// Render DeskDive's compact top-bar HUD capsule in premultiplied RGBA (`tiny_skia::Pixmap`).
-pub fn render_compact_pill(
+#[derive(Hash, PartialEq, Eq)]
+struct TextCacheKey {
     width: u32,
     height: u32,
-    state: &PillState,
-    phase: Option<HudPhase>,
-    pulse: f32, // 0.0..=1.0
-) -> Pixmap {
-    let mut pm = Pixmap::new(width, height).expect("non-zero compact pill size");
-    let (w, h) = (width as f32, height as f32);
-    let radius = h * 0.5;
-    let (or, og, ob) = orb_rgb(state);
-    let active = is_animated(state);
+    status: &'static str,
+    meta: String,
+    cmd: String,
+    cmd_muted: bool,
+}
 
-    // Capsule dark body + subtle rim (matching DeskDive render.rs DARK/RIM palette).
-    if let Some(bg) = rounded_rect_path(0.5, 0.5, w - 1.0, h - 1.0, radius) {
-        let mut fill_paint = Paint::default();
-        fill_paint.set_color_rgba8(20, 21, 24, 246);
-        fill_paint.anti_alias = true;
-        pm.fill_path(
-            &bg,
-            &fill_paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+/// Persistent `cosmic-text` renderer with cached text overlays so pulse animation
+/// frames reuse shaped text and stay lightweight on Raspberry Pi Zero 2 W.
+pub struct CardRenderer {
+    fonts: FontSystem,
+    swash: SwashCache,
+    text_layers: HashMap<TextCacheKey, Pixmap>,
+}
 
-        let mut rim_paint = Paint::default();
-        if active {
-            // Subtle colored rim pulse while operating.
-            let mix = 0.22 + 0.18 * pulse;
-            let rr = (47.0 * (1.0 - mix) + f32::from(or) * mix) as u8;
-            let rg = (50.0 * (1.0 - mix) + f32::from(og) * mix) as u8;
-            let rb = (56.0 * (1.0 - mix) + f32::from(ob) * mix) as u8;
-            rim_paint.set_color_rgba8(rr, rg, rb, 240);
-        } else {
-            rim_paint.set_color_rgba8(54, 58, 66, 230);
+impl Default for CardRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CardRenderer {
+    pub fn new() -> Self {
+        let fonts = Self::load_fonts();
+        Self {
+            fonts,
+            swash: SwashCache::new(),
+            text_layers: HashMap::new(),
         }
-        rim_paint.anti_alias = true;
-        let stroke = Stroke {
-            width: 1.0,
-            ..Default::default()
+    }
+
+    /// Load a minimal Sans + CJK font set on CardputerZero so HUD startup takes
+    /// <100ms instead of scanning every system font (which also keeps RAM low on
+    /// Raspberry Pi Zero 2 W and avoids serif fallback on SemiBold Chinese glyphs).
+    fn load_fonts() -> FontSystem {
+        let mut db = cosmic_text::fontdb::Database::new();
+        let mut loaded_cjk = false;
+
+        for latin in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ] {
+            if std::path::Path::new(latin).is_file() {
+                let _ = db.load_font_file(latin);
+            }
+        }
+        // Prefer clean modern Noto Sans CJK (Regular + Bold); fall back to lightweight Droid Sans Fallback.
+        for cjk in [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        ] {
+            if std::path::Path::new(cjk).is_file() && db.load_font_file(cjk).is_ok() {
+                loaded_cjk = true;
+            }
+        }
+        if !loaded_cjk {
+            let fallback = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf";
+            if std::path::Path::new(fallback).is_file() && db.load_font_file(fallback).is_ok() {
+                loaded_cjk = true;
+            }
+        }
+
+        if loaded_cjk && !db.is_empty() {
+            db.set_sans_serif_family("Noto Sans CJK SC");
+            FontSystem::new_with_locale_and_db("zh-CN".into(), db)
+        } else {
+            FontSystem::new()
+        }
+    }
+
+    fn draw_text_line(
+        &mut self,
+        pm: &mut Pixmap,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        text: &str,
+        color: Color,
+        font_size: f32,
+        weight: Weight,
+        align: Align,
+    ) {
+        if w == 0 || h == 0 || text.is_empty() {
+            return;
+        }
+        let mut buffer = Buffer::new_empty(Metrics::new(font_size, h as f32));
+        buffer.set_size(Some(w as f32), Some(h as f32));
+        buffer.set_wrap(Wrap::None);
+        buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        buffer.set_text(
+            text.lines().next().unwrap_or_default(),
+            &Attrs::new().family(Family::SansSerif).weight(weight),
+            Shaping::Advanced,
+            Some(align),
+        );
+        buffer.shape_until_scroll(&mut self.fonts, false);
+
+        let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+        let dst = pm.data_mut();
+        buffer.draw(&mut self.fonts, &mut self.swash, color, |gx, gy, gw, gh, c| {
+            let ca = u32::from(c.a());
+            if ca == 0 {
+                return;
+            }
+            for py in gy..gy + gh as i32 {
+                let dy = y + py;
+                if py < 0 || py >= h as i32 || dy < 0 || dy >= ph {
+                    continue;
+                }
+                for px in gx..gx + gw as i32 {
+                    let dx = x + px;
+                    if px < 0 || px >= w as i32 || dx < 0 || dx >= pw {
+                        continue;
+                    }
+                    let idx = 4 * (dy as usize * pw as usize + dx as usize);
+                    // Premultiplied source-over into tiny-skia Pixmap.
+                    let sr = (u32::from(c.r()) * ca + 127) / 255;
+                    let sg = (u32::from(c.g()) * ca + 127) / 255;
+                    let sb = (u32::from(c.b()) * ca + 127) / 255;
+                    let inv = 255 - ca;
+                    dst[idx] = (sr + (u32::from(dst[idx]) * inv + 127) / 255).min(255) as u8;
+                    dst[idx + 1] =
+                        (sg + (u32::from(dst[idx + 1]) * inv + 127) / 255).min(255) as u8;
+                    dst[idx + 2] =
+                        (sb + (u32::from(dst[idx + 2]) * inv + 127) / 255).min(255) as u8;
+                    dst[idx + 3] =
+                        (ca + (u32::from(dst[idx + 3]) * inv + 127) / 255).min(255) as u8;
+                }
+            }
+        });
+    }
+
+    fn text_layer(
+        &mut self,
+        width: u32,
+        height: u32,
+        status: &'static str,
+        meta: &str,
+        cmd: &str,
+        cmd_muted: bool,
+    ) -> &Pixmap {
+        let key = TextCacheKey {
+            width,
+            height,
+            status,
+            meta: meta.to_string(),
+            cmd: cmd.to_string(),
+            cmd_muted,
         };
-        pm.stroke_path(&bg, &rim_paint, &stroke, Transform::identity(), None);
+        if !self.text_layers.contains_key(&key) {
+            if self.text_layers.len() >= 6 {
+                self.text_layers.clear();
+            }
+            let compact = height <= 46;
+            let header_y = if compact { 2 } else { 3 };
+            let header_h = if compact { 17 } else { 19 };
+            let tray_x = if compact { 7 } else { 8 };
+            let tray_y = if compact { 20 } else { 24 };
+            let tray_w = width.saturating_sub(tray_x * 2);
+            let tray_h = height.saturating_sub(tray_y + if compact { 4 } else { 5 });
+
+            let mut layer = Pixmap::new(width, height).expect("non-zero HUD size");
+            let status_size = if compact { 11.5 } else { 12.5 };
+            let meta_size = if compact { 10.0 } else { 10.5 };
+            let cmd_size = if compact { 11.5 } else { 12.5 };
+
+            // Row 1 left: bold live status label.
+            let status_x = if compact { 25 } else { 27 };
+            let status_w = if compact { 72 } else { 80 };
+            self.draw_text_line(
+                &mut layer,
+                status_x,
+                header_y,
+                status_w,
+                header_h,
+                status,
+                Color::rgb(244, 241, 234),
+                status_size,
+                Weight::BOLD,
+                Align::Left,
+            );
+
+            // Row 1 right: DeskDive brand or voice context when Row 2 shows an action.
+            let meta_x = status_x + status_w as i32 + 4;
+            let meta_w = (width as i32 - meta_x - if compact { 8 } else { 10 }).max(0) as u32;
+            let meta_color = if meta == "DeskDive" {
+                Color::rgb(130, 136, 148)
+            } else {
+                Color::rgb(184, 190, 200)
+            };
+            self.draw_text_line(
+                &mut layer,
+                meta_x,
+                header_y + 1,
+                meta_w,
+                header_h.saturating_sub(1),
+                meta,
+                meta_color,
+                meta_size,
+                Weight::NORMAL,
+                Align::Right,
+            );
+
+            // Row 2: last executed command inside the inner dark tray.
+            let cmd_color = if cmd_muted {
+                Color::rgb(142, 148, 160)
+            } else {
+                Color::rgb(246, 244, 238)
+            };
+            self.draw_text_line(
+                &mut layer,
+                tray_x as i32 + 11,
+                tray_y as i32 + if compact { 1 } else { 0 },
+                tray_w.saturating_sub(17),
+                tray_h,
+                cmd,
+                cmd_color,
+                cmd_size,
+                Weight::NORMAL,
+                Align::Left,
+            );
+
+            self.text_layers.insert(key, layer);
+            return self
+                .text_layers
+                .get(&TextCacheKey {
+                    width,
+                    height,
+                    status,
+                    meta: meta.to_string(),
+                    cmd: cmd.to_string(),
+                    cmd_muted,
+                })
+                .unwrap();
+        }
+        self.text_layers.get(&key).unwrap()
     }
 
-    // Glowing orb on the left side of the capsule.
-    let cx = (height as f32 * 0.56).max(9.0);
-    let cy = h * 0.5;
-    let halo_r = if active { 4.8 + 1.3 * pulse } else { 4.5 };
-    let halo_a = if active {
-        (52.0 + 48.0 * pulse) as u8
-    } else {
-        42
-    };
-    if let Some(halo) = PathBuilder::from_circle(cx, cy, halo_r) {
-        let mut hp = Paint::default();
-        hp.set_color_rgba8(or, og, ob, halo_a);
-        hp.anti_alias = true;
-        pm.fill_path(&halo, &hp, FillRule::Winding, Transform::identity(), None);
-    }
-    if let Some(core) = PathBuilder::from_circle(cx, cy, 3.0) {
-        let mut cp = Paint::default();
-        cp.set_color_rgba8(or, og, ob, 255);
-        cp.anti_alias = true;
-        pm.fill_path(&core, &cp, FillRule::Winding, Transform::identity(), None);
-    }
-    if let Some(spec) = PathBuilder::from_circle(cx - 0.9, cy - 0.9, 0.9) {
-        let mut sp = Paint::default();
-        sp.set_color_rgba8(255, 255, 255, 145);
-        sp.anti_alias = true;
-        pm.fill_path(&spec, &sp, FillRule::Winding, Transform::identity(), None);
-    }
+    /// Render DeskDive's 2-row floating HUD card in premultiplied RGBA (`tiny_skia::Pixmap`).
+    pub fn render_card(
+        &mut self,
+        width: u32,
+        height: u32,
+        state: &PillState,
+        phase: Option<HudPhase>,
+        display: &HudDisplayState,
+        pulse: f32,
+    ) -> Pixmap {
+        let mut pm = Pixmap::new(width, height).expect("non-zero HUD size");
+        let (w, h) = (width as f32, height as f32);
+        let compact = height <= 46;
+        let radius = if compact { 10.0 } else { 12.0 };
+        let (or, og, ob) = orb_rgb(state);
+        let active = is_animated(state);
 
-    // Crisp 5x7 pixel status label to the right of the orb.
-    let label = pill_label(state, phase);
-    let text_w = (label.len() as i32 * 6 - 1).max(0);
-    let left_pad = (cx + 7.5).ceil() as i32;
-    let right_limit = width as i32 - 5;
-    let avail = (right_limit - left_pad).max(0);
-    let start_x = left_pad + ((avail - text_w).max(0)) / 2;
-    let start_y = (height as i32 - 7) / 2;
+        // Outer dark glass card + subtle colored rim.
+        if let Some(bg) = rounded_rect_path(0.5, 0.5, w - 1.0, h - 1.0, radius) {
+            let mut fill_paint = Paint::default();
+            fill_paint.set_color_rgba8(18, 20, 25, 246);
+            fill_paint.anti_alias = true;
+            pm.fill_path(
+                &bg,
+                &fill_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
 
-    let dst = pm.data_mut();
-    let pw = width as i32;
-    let ph = height as i32;
-    let ink = [244u8, 241u8, 234u8, 255u8];
-    for (ci, ch) in label.chars().enumerate() {
-        let rows = glyph_5x7(ch);
-        let gx = start_x + (ci as i32) * 6;
-        for (ry, &bits) in rows.iter().enumerate() {
-            let py = start_y + ry as i32;
-            if py < 0 || py >= ph {
+            let mut rim_paint = Paint::default();
+            if active {
+                let mix = 0.28 + 0.22 * pulse;
+                let rr = (50.0 * (1.0 - mix) + f32::from(or) * mix) as u8;
+                let rg = (54.0 * (1.0 - mix) + f32::from(og) * mix) as u8;
+                let rb = (62.0 * (1.0 - mix) + f32::from(ob) * mix) as u8;
+                rim_paint.set_color_rgba8(rr, rg, rb, 242);
+            } else {
+                rim_paint.set_color_rgba8(60, 65, 76, 232);
+            }
+            rim_paint.anti_alias = true;
+            let stroke = Stroke {
+                width: 1.25,
+                ..Default::default()
+            };
+            pm.stroke_path(&bg, &rim_paint, &stroke, Transform::identity(), None);
+        }
+
+        // Row 1 glowing status orb.
+        let cx = if compact { 14.5 } else { 15.5 };
+        let cy = if compact { 11.0 } else { 12.5 };
+        let halo_r = if active { 5.4 + 1.6 * pulse } else { 5.0 };
+        let halo_a = if active {
+            (54.0 + 52.0 * pulse) as u8
+        } else {
+            42
+        };
+        if let Some(halo) = PathBuilder::from_circle(cx, cy, halo_r) {
+            let mut hp = Paint::default();
+            hp.set_color_rgba8(or, og, ob, halo_a);
+            hp.anti_alias = true;
+            pm.fill_path(&halo, &hp, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(core) = PathBuilder::from_circle(cx, cy, if compact { 3.5 } else { 3.9 }) {
+            let mut cp = Paint::default();
+            cp.set_color_rgba8(or, og, ob, 255);
+            cp.anti_alias = true;
+            pm.fill_path(&core, &cp, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(spec) = PathBuilder::from_circle(cx - 1.0, cy - 1.0, 1.0) {
+            let mut sp = Paint::default();
+            sp.set_color_rgba8(255, 255, 255, 160);
+            sp.anti_alias = true;
+            pm.fill_path(&spec, &sp, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // Row 2 inner command tray.
+        let tray_x = if compact { 7.0 } else { 8.0 };
+        let tray_y = if compact { 20.0 } else { 24.0 };
+        let tray_w = (w - tray_x * 2.0).max(20.0);
+        let tray_h = (h - tray_y - if compact { 4.0 } else { 5.0 }).max(14.0);
+        let tray_r = if compact { 5.5 } else { 6.5 };
+        if let Some(tray) = rounded_rect_path(tray_x, tray_y, tray_w, tray_h, tray_r) {
+            let mut tp = Paint::default();
+            tp.set_color_rgba8(31, 34, 42, 250);
+            tp.anti_alias = true;
+            pm.fill_path(&tray, &tp, FillRule::Winding, Transform::identity(), None);
+
+            let mut ts = Paint::default();
+            if *state == PillState::Running {
+                ts.set_color_rgba8(or, og, ob, 95);
+            } else {
+                ts.set_color_rgba8(52, 57, 68, 200);
+            }
+            ts.anti_alias = true;
+            pm.stroke_path(
+                &tray,
+                &ts,
+                &Stroke {
+                    width: 1.0,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+
+        // Colored accent indicator bar inside the left edge of the command tray.
+        let (cmd, cmd_muted, meta) = display.resolve_lines(state);
+        if let Some(bar) =
+            rounded_rect_path(tray_x + 4.0, tray_y + 3.5, 2.6, (tray_h - 7.0).max(4.0), 1.3)
+        {
+            let mut bp = Paint::default();
+            if cmd_muted {
+                bp.set_color_rgba8(96, 102, 114, 210);
+            } else {
+                bp.set_color_rgba8(or, og, ob, 240);
+            }
+            bp.anti_alias = true;
+            pm.fill_path(&bar, &bp, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // Composite cached CJK/Latin text layer over the card.
+        let status = status_label(state, phase);
+        let text_pm = self.text_layer(width, height, status, &meta, &cmd, cmd_muted);
+        let src = text_pm.data();
+        let dst = pm.data_mut();
+        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            let sa = u32::from(s[3]);
+            if sa == 0 {
                 continue;
             }
-            for rx in 0..5 {
-                if (bits & (1 << (4 - rx))) != 0 {
-                    let px = gx + rx;
-                    if px >= left_pad && px < right_limit && px >= 0 && px < pw {
-                        let idx = ((py * pw + px) * 4) as usize;
-                        dst[idx..idx + 4].copy_from_slice(&ink);
-                    }
+            if sa == 255 {
+                d.copy_from_slice(s);
+            } else {
+                let inv = 255 - sa;
+                d[0] = (u32::from(s[0]) + (u32::from(d[0]) * inv + 127) / 255).min(255) as u8;
+                d[1] = (u32::from(s[1]) + (u32::from(d[1]) * inv + 127) / 255).min(255) as u8;
+                d[2] = (u32::from(s[2]) + (u32::from(d[2]) * inv + 127) / 255).min(255) as u8;
+                d[3] = (sa + (u32::from(d[3]) * inv + 127) / 255).min(255) as u8;
+            }
+        }
+
+        // Subtle animated scan shimmer along bottom inner edge when actively operating.
+        if active && width >= 40 {
+            let bar_y = (height - 2) as usize;
+            let span = (width as f32 - 36.0).max(16.0);
+            let center = 18.0 + span * pulse;
+            for x in 14..(width as usize - 14) {
+                let dist = (x as f32 - center).abs();
+                if dist < 18.0 {
+                    let k = (1.0 - dist / 18.0) * 0.78;
+                    let idx = (bar_y * width as usize + x) * 4;
+                    dst[idx] = (f32::from(dst[idx]) * (1.0 - k) + f32::from(or) * k) as u8;
+                    dst[idx + 1] = (f32::from(dst[idx + 1]) * (1.0 - k) + f32::from(og) * k) as u8;
+                    dst[idx + 2] = (f32::from(dst[idx + 2]) * (1.0 - k) + f32::from(ob) * k) as u8;
+                    dst[idx + 3] = 255;
                 }
             }
         }
-    }
 
-    // Subtle animated scan-bar shimmer along bottom inner edge when actively operating.
-    if active && width >= 30 {
-        let bar_y = (height - 2) as usize;
-        let span = (width as f32 - 22.0).max(8.0);
-        let center = 11.0 + span * pulse;
-        for x in 10..(width as usize - 10) {
-            let dist = (x as f32 - center).abs();
-            if dist < 9.0 {
-                let k = (1.0 - dist / 9.0) * 0.72;
-                let idx = (bar_y * width as usize + x) * 4;
-                dst[idx] = (f32::from(dst[idx]) * (1.0 - k) + f32::from(or) * k) as u8;
-                dst[idx + 1] = (f32::from(dst[idx + 1]) * (1.0 - k) + f32::from(og) * k) as u8;
-                dst[idx + 2] = (f32::from(dst[idx + 2]) * (1.0 - k) + f32::from(ob) * k) as u8;
-                dst[idx + 3] = 255;
-            }
-        }
+        pm
     }
-
-    pm
 }
 
 fn rgb888_to_565(r: u8, g: u8, b: u8) -> u16 {
@@ -277,7 +589,7 @@ fn rgb565_to_888(px: u16) -> (u8, u8, u8) {
     (r, g, b)
 }
 
-/// Direct `/dev/fb0` mini-screen top-status-bar pill with automatic pixel backup & restore.
+/// Direct `/dev/fb0` mini-screen top-center floating HUD card with smart pixel backup & restore.
 struct FbStatusBar {
     fb: FbInfo,
     file: File,
@@ -286,7 +598,7 @@ struct FbStatusBar {
     w: usize,
     h: usize,
     saved_bg: Option<Vec<u16>>,
-    orb_sentinel: Option<(usize, u16)>,
+    sentinels: Vec<(usize, u16)>,
     visible: bool,
 }
 
@@ -300,12 +612,12 @@ impl FbStatusBar {
         Some(Self {
             fb,
             file,
-            x: MINI_PILL_X,
-            y: MINI_PILL_Y,
-            w: MINI_PILL_W as usize,
-            h: MINI_PILL_H as usize,
+            x: MINI_HUD_X,
+            y: MINI_HUD_Y,
+            w: MINI_HUD_W as usize,
+            h: MINI_HUD_H as usize,
             saved_bg: None,
-            orb_sentinel: None,
+            sentinels: Vec::new(),
             visible: false,
         })
     }
@@ -342,15 +654,28 @@ impl FbStatusBar {
         }
     }
 
-    fn draw(&mut self, state: &PillState, phase: Option<HudPhase>, pulse: f32) {
-        // Refresh backing snapshot if we weren't visible OR if another app repainted fb0 over us.
-        let need_snapshot = match (&self.saved_bg, self.orb_sentinel) {
-            (None, _) => true,
-            (Some(_), Some((idx, expected))) => self
-                .read_rect()
-                .is_some_and(|cur| cur.get(idx).copied() != Some(expected)),
-            (Some(_), None) => true,
+    fn sentinels_match(&mut self) -> bool {
+        if self.sentinels.is_empty() {
+            return false;
+        }
+        let Some(cur) = self.read_rect() else {
+            return false;
         };
+        self.sentinels
+            .iter()
+            .all(|&(idx, expected)| cur.get(idx).copied() == Some(expected))
+    }
+
+    fn draw(
+        &mut self,
+        renderer: &mut CardRenderer,
+        state: &PillState,
+        phase: Option<HudPhase>,
+        display: &HudDisplayState,
+        pulse: f32,
+    ) {
+        // Refresh backing snapshot if we weren't visible OR if another app repainted fb0 over us.
+        let need_snapshot = self.saved_bg.is_none() || !self.sentinels_match();
         if need_snapshot {
             if let Some(bg) = self.read_rect() {
                 self.saved_bg = Some(bg);
@@ -362,7 +687,7 @@ impl FbStatusBar {
             return;
         };
 
-        let pm = render_compact_pill(self.w as u32, self.h as u32, state, phase, pulse);
+        let pm = renderer.render_card(self.w as u32, self.h as u32, state, phase, display, pulse);
         let src = pm.data();
         let mut out = vec![0u16; self.w * self.h];
         for i in 0..(self.w * self.h) {
@@ -372,7 +697,6 @@ impl FbStatusBar {
             } else if sa == 255 {
                 out[i] = rgb888_to_565(src[i * 4], src[i * 4 + 1], src[i * 4 + 2]);
             } else {
-                // tiny-skia Pixmap is premultiplied RGBA.
                 let (br, bgc, bb) = rgb565_to_888(bg[i]);
                 let inv = 255 - sa;
                 let r = (src[i * 4] as u32 + (br as u32 * inv + 127) / 255).min(255) as u8;
@@ -382,30 +706,25 @@ impl FbStatusBar {
             }
         }
 
-        let sentinel_x = ((self.h as f32 * 0.56).max(9.0)).round() as usize;
-        let sentinel_y = self.h / 2;
-        let sentinel_idx = sentinel_y * self.w + sentinel_x.min(self.w - 1);
-        self.orb_sentinel = Some((sentinel_idx, out[sentinel_idx]));
+        let orb_idx = 11 * self.w + 14;
+        let tray_idx = (self.h - 8) * self.w + (self.w - 14);
+        self.sentinels = vec![(orb_idx, out[orb_idx]), (tray_idx, out[tray_idx])];
         self.write_rect(&out);
         self.visible = true;
     }
 
     fn hide(&mut self) {
-        if self.visible
-            && let Some(bg) = self.saved_bg.take()
-        {
-            // Only restore if our pill is still what's on screen (never clobber a newer app frame).
-            let still_ours = match self.orb_sentinel {
-                Some((idx, expected)) => self
-                    .read_rect()
-                    .is_some_and(|cur| cur.get(idx).copied() == Some(expected)),
-                None => true,
-            };
-            if still_ours {
+        if self.visible && self.saved_bg.is_some() {
+            let still_ours = self.sentinels_match();
+            if let Some(bg) = self.saved_bg.take()
+                && still_ours
+            {
                 self.write_rect(&bg);
             }
+        } else {
+            self.saved_bg = None;
         }
-        self.orb_sentinel = None;
+        self.sentinels.clear();
         self.visible = false;
     }
 }
@@ -417,7 +736,7 @@ impl Drop for FbStatusBar {
 }
 
 // ---------------------------------------------------------------------------
-// Wayland `zwlr_layer_shell_v1` top-center Overlay pill for extension screen
+// Wayland `zwlr_layer_shell_v1` top-center Overlay card for extension screen
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "wayland")]
@@ -635,14 +954,13 @@ mod wayland_bar {
             let shm = state.shm.clone()?;
             let layer_shell = state.layer_shell.clone()?;
 
-            let w = EXT_PILL_W;
-            let h = EXT_PILL_H;
+            let w = EXT_HUD_W;
+            let h = EXT_HUD_H;
             let stride = (w * 4) as i32;
             let frame_bytes = (stride as usize) * (h as usize);
             // 3 slots: 2 ping-pong active frames + 1 permanently all-zero transparent buffer for instant hide.
             let total_bytes = frame_bytes * 3;
 
-            // Create an unlinked shared memory backing file in XDG_RUNTIME_DIR.
             let shm_path = runtime.join(format!("deskdive-hud-{}.shm", uuid::Uuid::new_v4()));
             let shm_file = OpenOptions::new()
                 .read(true)
@@ -683,7 +1001,7 @@ mod wayland_bar {
             );
 
             let surface = compositor.create_surface(&qh, ());
-            // Empty input region makes the status pill 100% click-through.
+            // Empty input region makes the floating HUD 100% click-through.
             let empty_region = compositor.create_region(&qh, ());
             surface.set_input_region(Some(&empty_region));
             empty_region.destroy();
@@ -698,14 +1016,11 @@ mod wayland_bar {
             );
             layer_surface.set_size(w, h);
             layer_surface.set_anchor(Anchor::Top);
-            layer_surface.set_margin(EXT_PILL_TOP_MARGIN, 0, 0, 0);
-            // -1 tells wlr-layer-shell compositors (labwc) to ignore panel exclusive zones
-            // so the pill docks inside the true top status bar (y=3..21) even when wf-panel-pi runs.
+            layer_surface.set_margin(EXT_HUD_TOP_MARGIN, 0, 0, 0);
             layer_surface.set_exclusive_zone(-1);
             layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
             surface.commit();
 
-            // Complete initial configure handshake.
             for _ in 0..3 {
                 if queue.roundtrip(&mut state).is_err() {
                     return None;
@@ -720,7 +1035,6 @@ mod wayland_bar {
             if let Some(serial) = state.pending_serial.take() {
                 layer_surface.ack_configure(serial);
             }
-            // Start mapped with the fully transparent clear buffer so hide/restore never re-triggers configure.
             surface.attach(Some(&clear_buffer), 0, 0);
             surface.damage_buffer(0, 0, w as i32, h as i32);
             surface.commit();
@@ -750,11 +1064,18 @@ mod wayland_bar {
             }
         }
 
-        pub fn draw(&mut self, state: &PillState, phase: Option<HudPhase>, pulse: f32) {
+        pub fn draw(
+            &mut self,
+            renderer: &mut CardRenderer,
+            state: &PillState,
+            phase: Option<HudPhase>,
+            display: &HudDisplayState,
+            pulse: f32,
+        ) {
             if self.state.closed {
                 return;
             }
-            let pm = render_compact_pill(self.w, self.h, state, phase, pulse);
+            let pm = renderer.render_card(self.w, self.h, state, phase, display, pulse);
             let src = pm.data();
             let frame_bytes = (self.w as usize) * (self.h as usize) * 4;
             let mut bgra = vec![0u8; frame_bytes];
@@ -787,8 +1108,6 @@ mod wayland_bar {
                 return;
             }
             self.ack_pending();
-            // Swap to the 100%-transparent buffer instead of unmapping, avoiding layer-shell
-            // reconfigure races while leaving zero visible pixels on screen or in captures.
             self.surface.attach(Some(&self.clear_buffer), 0, 0);
             self.surface.damage_buffer(0, 0, self.w as i32, self.h as i32);
             self.surface.commit();
@@ -809,10 +1128,14 @@ mod wayland_bar {
 
 enum Cmd {
     Present {
+        generation_id: u64,
         state: PillState,
+        command: Option<String>,
         ack: oneshot::Sender<()>,
     },
     Phase(Option<HudPhase>),
+    Action(String),
+    Partial(String),
     Hide {
         ack: oneshot::Sender<()>,
     },
@@ -823,6 +1146,7 @@ enum Cmd {
 }
 
 fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
+    let mut renderer = CardRenderer::new();
     let mut fb = if enable_mini { FbStatusBar::open() } else { None };
     #[cfg(feature = "wayland")]
     let mut wl = if enable_ext {
@@ -835,6 +1159,7 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
 
     let mut state = PillState::Terminated;
     let mut phase: Option<HudPhase> = None;
+    let mut display = HudDisplayState::default();
     let mut hidden_for_capture = false;
     let started = StdInstant::now();
 
@@ -843,10 +1168,12 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
         0.5 + 0.5 * (secs * 4.4).sin()
     };
 
-    let render_all = |fb: &mut Option<FbStatusBar>,
+    let render_all = |renderer: &mut CardRenderer,
+                      fb: &mut Option<FbStatusBar>,
                       #[cfg(feature = "wayland")] wl: &mut Option<wayland_bar::WaylandStatusBar>,
                       state: &PillState,
                       phase: Option<HudPhase>,
+                      display: &HudDisplayState,
                       hidden: bool| {
         if hidden || *state == PillState::Terminated {
             if let Some(b) = fb.as_mut() {
@@ -860,11 +1187,11 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
         }
         let pulse = pulse_now(started);
         if let Some(b) = fb.as_mut() {
-            b.draw(state, phase, pulse);
+            b.draw(renderer, state, phase, display, pulse);
         }
         #[cfg(feature = "wayland")]
         if let Some(w) = wl.as_mut() {
-            w.draw(state, phase, pulse);
+            w.draw(renderer, state, phase, display, pulse);
         }
     };
 
@@ -875,17 +1202,25 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
             Duration::from_secs(1)
         };
         match rx.recv_timeout(timeout) {
-            Ok(Cmd::Present { state: next, ack }) => {
+            Ok(Cmd::Present {
+                generation_id,
+                state: next,
+                command,
+                ack,
+            }) => {
                 if next != PillState::Running {
                     phase = None;
                 }
+                display.on_present(generation_id, &next, command);
                 state = next;
                 render_all(
+                    &mut renderer,
                     &mut fb,
                     #[cfg(feature = "wayland")]
                     &mut wl,
                     &state,
                     phase,
+                    &display,
                     hidden_for_capture,
                 );
                 let _ = ack.send(());
@@ -893,11 +1228,39 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
             Ok(Cmd::Phase(next_phase)) => {
                 phase = next_phase;
                 render_all(
+                    &mut renderer,
                     &mut fb,
                     #[cfg(feature = "wayland")]
                     &mut wl,
                     &state,
                     phase,
+                    &display,
+                    hidden_for_capture,
+                );
+            }
+            Ok(Cmd::Action(action)) => {
+                display.on_action(action);
+                render_all(
+                    &mut renderer,
+                    &mut fb,
+                    #[cfg(feature = "wayland")]
+                    &mut wl,
+                    &state,
+                    phase,
+                    &display,
+                    hidden_for_capture,
+                );
+            }
+            Ok(Cmd::Partial(text)) => {
+                display.on_partial(text);
+                render_all(
+                    &mut renderer,
+                    &mut fb,
+                    #[cfg(feature = "wayland")]
+                    &mut wl,
+                    &state,
+                    phase,
+                    &display,
                     hidden_for_capture,
                 );
             }
@@ -910,18 +1273,19 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
                 if let Some(w) = wl.as_mut() {
                     w.hide();
                 }
-                // Give compositor/fb a brief beat to settle before capture reads pixels.
                 thread::sleep(Duration::from_millis(8));
                 let _ = ack.send(());
             }
             Ok(Cmd::Restore { ack }) => {
                 hidden_for_capture = false;
                 render_all(
+                    &mut renderer,
                     &mut fb,
                     #[cfg(feature = "wayland")]
                     &mut wl,
                     &state,
                     phase,
+                    &display,
                     hidden_for_capture,
                 );
                 let _ = ack.send(());
@@ -930,11 +1294,13 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
             Err(RecvTimeoutError::Timeout) => {
                 if !hidden_for_capture && state != PillState::Terminated {
                     render_all(
+                        &mut renderer,
                         &mut fb,
                         #[cfg(feature = "wayland")]
                         &mut wl,
                         &state,
                         phase,
+                        &display,
                         hidden_for_capture,
                     );
                 }
@@ -951,7 +1317,7 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
     }
 }
 
-/// Top-center DeskDive status bar overlay for CardputerZero (mini LCD + Wayland extension screen).
+/// Top-center DeskDive floating HUD overlay for CardputerZero (mini LCD + Wayland extension screen).
 pub struct Cp0StatusOverlay {
     tx: Mutex<Option<Sender<Cmd>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -977,6 +1343,26 @@ impl Cp0StatusOverlay {
             let _ = tx.send(cmd);
         }
     }
+
+    fn present_with_context(
+        &self,
+        scene: Scene,
+        generation_id: u64,
+        command: Option<String>,
+    ) -> BoxFuture<'_, Result<(), OverlayError>> {
+        async move {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            self.send(Cmd::Present {
+                generation_id,
+                state: scene.pill,
+                command,
+                ack: ack_tx,
+            });
+            let _ = ack_rx.await;
+            Ok(())
+        }
+        .boxed()
+    }
 }
 
 impl Drop for Cp0StatusOverlay {
@@ -991,13 +1377,19 @@ impl Drop for Cp0StatusOverlay {
 }
 
 impl Overlay for Cp0StatusOverlay {
-    fn present_hud(&self, scene: Scene, context: HudContext) -> BoxFuture<'_, Result<(), OverlayError>> {
+    fn present_hud(
+        &self,
+        scene: Scene,
+        context: HudContext,
+    ) -> BoxFuture<'_, Result<(), OverlayError>> {
         self.generation.store(context.generation_id, Ordering::Relaxed);
-        self.present(scene)
+        let command = context.command.map(|c| c.to_string());
+        self.present_with_context(scene, context.generation_id, command)
     }
 
     fn invalidate_feedback(&self, generation_id: u64) {
-        self.generation.store(generation_id.saturating_add(1), Ordering::Relaxed);
+        self.generation
+            .store(generation_id.saturating_add(1), Ordering::Relaxed);
         self.send(Cmd::Phase(None));
     }
 
@@ -1007,12 +1399,16 @@ impl Overlay for Cp0StatusOverlay {
         }
         match cue.kind {
             HudCueKind::Phase(p) => self.send(Cmd::Phase(Some(p))),
+            HudCueKind::Action(summary) => self.send(Cmd::Action(summary)),
             HudCueKind::Click { .. } => self.send(Cmd::Phase(Some(HudPhase::Clicking))),
             HudCueKind::Drag { .. } => self.send(Cmd::Phase(Some(HudPhase::Dragging))),
-            HudCueKind::Shortcut(_) => self.send(Cmd::Phase(Some(HudPhase::Typing))),
+            HudCueKind::Shortcut(chord) => {
+                self.send(Cmd::Phase(Some(HudPhase::Typing)));
+                self.send(Cmd::Action(format!("按键 {chord}")));
+            }
             HudCueKind::Target(_) => self.send(Cmd::Phase(Some(HudPhase::Locating))),
             HudCueKind::ActionFinished => self.send(Cmd::Phase(Some(HudPhase::Checking))),
-            HudCueKind::Partial(_) => {}
+            HudCueKind::Partial(text) => self.send(Cmd::Partial(text)),
         }
     }
 
@@ -1021,16 +1417,8 @@ impl Overlay for Cp0StatusOverlay {
     }
 
     fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
-        async move {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            self.send(Cmd::Present {
-                state: scene.pill,
-                ack: ack_tx,
-            });
-            let _ = ack_rx.await;
-            Ok(())
-        }
-        .boxed()
+        let gen_id = self.generation.load(Ordering::Relaxed);
+        self.present_with_context(scene, gen_id, None)
     }
 
     fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {
@@ -1063,21 +1451,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_mini_and_ext_pills_with_opaque_body() {
-        let mini = render_compact_pill(
-            MINI_PILL_W,
-            MINI_PILL_H,
-            &PillState::Running,
-            Some(HudPhase::Clicking),
+    fn renders_mini_and_ext_cards_with_last_command() {
+        let mut renderer = CardRenderer::new();
+        let mut display = HudDisplayState::default();
+        display.on_present(1, &PillState::Running, Some("重新输入百度网址".into()));
+        display.on_action("输入 https://www.baidu.com".into());
+        // Returning to Listening with command=None must preserve the last executed command.
+        display.on_present(2, &PillState::Listening, None);
+
+        let (cmd, muted, meta) = display.resolve_lines(&PillState::Listening);
+        assert_eq!(cmd, "输入 https://www.baidu.com");
+        assert!(!muted);
+        assert_eq!(meta, "语音: 重新输入百度网址");
+
+        let mini = renderer.render_card(
+            MINI_HUD_W,
+            MINI_HUD_H,
+            &PillState::Listening,
+            None,
+            &display,
             0.5,
         );
-        assert_eq!((mini.width(), mini.height()), (MINI_PILL_W, MINI_PILL_H));
-        // Center pixel must be filled (alpha > 200), corner (0,0) transparent.
+        assert_eq!((mini.width(), mini.height()), (MINI_HUD_W, MINI_HUD_H));
         assert_eq!(mini.data()[3], 0);
-        let center_idx = ((MINI_PILL_H / 2) * MINI_PILL_W + MINI_PILL_W / 2) as usize * 4;
+        let center_idx = ((MINI_HUD_H / 2) * MINI_HUD_W + MINI_HUD_W / 2) as usize * 4;
         assert!(mini.data()[center_idx + 3] > 200);
 
-        let ext = render_compact_pill(EXT_PILL_W, EXT_PILL_H, &PillState::Ready, None, 0.0);
-        assert_eq!((ext.width(), ext.height()), (EXT_PILL_W, EXT_PILL_H));
+        let ext = renderer.render_card(
+            EXT_HUD_W,
+            EXT_HUD_H,
+            &PillState::Running,
+            Some(HudPhase::Typing),
+            &display,
+            0.25,
+        );
+        assert_eq!((ext.width(), ext.height()), (EXT_HUD_W, EXT_HUD_H));
+    }
+
+    #[test]
+    fn new_turn_command_replaces_previous_action_until_next_action() {
+        let mut display = HudDisplayState::default();
+        display.on_present(1, &PillState::Running, Some("打开百度".into()));
+        display.on_action("按键 Enter".into());
+        display.on_present(2, &PillState::Listening, None);
+        assert_eq!(
+            display.resolve_lines(&PillState::Listening).0,
+            "按键 Enter"
+        );
+
+        display.on_present(3, &PillState::Running, Some("向下滚动".into()));
+        assert_eq!(display.resolve_lines(&PillState::Running).0, "向下滚动");
     }
 }

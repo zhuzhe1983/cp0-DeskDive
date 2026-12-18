@@ -866,6 +866,8 @@ class DeskDiveStore:
                     continue
                 if " [voice] " in ln:
                     return "🎤 " + ln.split(" [voice] ", 1)[1].strip()
+                if " [action] " in ln:
+                    return "▸ " + ln.split(" [action] ", 1)[1].strip()
                 if ln.startswith("INFO "):
                     continue
                 return ln
