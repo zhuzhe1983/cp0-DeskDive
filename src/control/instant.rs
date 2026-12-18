@@ -40,6 +40,25 @@ pub(super) async fn execute(
                 completed_at: Instant::now(),
             }
         }
+        #[cfg(target_os = "linux")]
+        Update::SemanticAction { intent, target, .. } if intent.starts_with("cp0_") => {
+            let started_at = Instant::now();
+            work.wait(crate::desktop::cp0::execute_cp0_semantic(
+                &intent,
+                &target,
+                work.ctx.cancellation_token.clone(),
+            ))
+            .await?;
+            Receipt {
+                observation_id: work
+                    .last
+                    .as_ref()
+                    .map(|o| o.observation_id)
+                    .unwrap_or_default(),
+                started_at,
+                completed_at: Instant::now(),
+            }
+        }
         _ => {
             return Err(ControlError::InvalidRequest(
                 "Unsupported local command".into(),
@@ -66,7 +85,13 @@ pub(super) fn parse(text: &str) -> Option<Update> {
     }
 
     let phrase = lower.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-    let phrase = phrase.trim_end_matches(['.', '!', '。', '！']);
+    let phrase = phrase.trim_end_matches(['.', '!', '?', '。', '！', '？']);
+    #[cfg(target_os = "linux")]
+    if crate::desktop::cp0::is_cardputerzero()
+        && let Some(cp0_update) = parse_cp0(phrase)
+    {
+        return Some(cp0_update);
+    }
     let action = match phrase {
         "clear" | "clear screen" | "clear annotations" | "clear overlay" | "清除标注"
         | "清空标注" => Action::Clear,
@@ -76,6 +101,204 @@ pub(super) fn parse(text: &str) -> Option<Update> {
         },
     };
     Some(Update::Ready(action))
+}
+
+fn parse_small_count(raw: &str) -> Option<u32> {
+    let s = raw
+        .trim()
+        .trim_end_matches(['个', '個', '下', '次', '步', '格', '页', '頁'])
+        .trim();
+    if s.is_empty() {
+        return Some(1);
+    }
+    if let Ok(n) = s.parse::<u32>() {
+        return (1..=10).contains(&n).then_some(n);
+    }
+    match s {
+        "一" => Some(1),
+        "二" | "两" | "兩" => Some(2),
+        "三" => Some(3),
+        "四" => Some(4),
+        "五" => Some(5),
+        "六" => Some(6),
+        "七" => Some(7),
+        "八" => Some(8),
+        "九" => Some(9),
+        "十" => Some(10),
+        _ => None,
+    }
+}
+
+fn cp0_semantic(intent: &str, target: impl Into<String>, effect: &str) -> Update {
+    Update::SemanticAction {
+        intent: intent.into(),
+        target: target.into(),
+        expected_effect: effect.into(),
+    }
+}
+
+/// Parse CardputerZero-specific instant voice commands (Z/C app list navigation,
+/// Tab+Enter screen unlock, Tab lock, Enter open, Esc back/home). Handles both
+/// Simplified and Traditional Chinese transcriptions plus English.
+#[allow(dead_code)]
+pub(super) fn parse_cp0(phrase: &str) -> Option<Update> {
+    let phrase = phrase.trim().trim_end_matches(['.', '!', '?', '。', '！', '？']);
+    if phrase.is_empty() {
+        return None;
+    }
+    match phrase {
+        // Tab + Enter unlock screen
+        "解锁" | "解锁屏幕" | "解屏" | "开锁" | "帮我解锁" | "帮我解锁屏幕" | "把屏幕解锁"
+        | "屏幕解锁" | "解鎖" | "解鎖螢幕" | "解鎖屏幕" | "開鎖" | "幫我解鎖" | "幫我解鎖螢幕"
+        | "unlock" | "unlock screen" => {
+            return Some(cp0_semantic(
+                "cp0_unlock",
+                "",
+                "Unlock CardputerZero screen with Tab then Enter",
+            ));
+        }
+        // Hold Tab 3s lock screen
+        "锁屏" | "锁定屏幕" | "锁住屏幕" | "帮我锁屏" | "鎖屏" | "鎖定螢幕" | "鎖定屏幕"
+        | "鎖住螢幕" | "幫我鎖屏" | "lock" | "lock screen" => {
+            return Some(cp0_semantic(
+                "cp0_lock",
+                "",
+                "Lock CardputerZero screen by holding Tab",
+            ));
+        }
+        // Enter open / confirm selected app
+        "打开它" | "打开这个" | "打开这个应用" | "打开当前应用" | "进入" | "确认" | "确定"
+        | "回车" | "打開它" | "打開這個" | "打開這個應用" | "打開當前應用" | "進入" | "確認"
+        | "確定" | "回車" | "open app" | "press enter" => {
+            return Some(cp0_semantic(
+                "cp0_enter",
+                "",
+                "Open highlighted CardputerZero app with Enter",
+            ));
+        }
+        // Esc back
+        "返回" | "返回上一级" | "返回上一頁" | "退出" | "退出应用" | "退出應用" => {
+            return Some(cp0_semantic(
+                "cp0_back",
+                "",
+                "Go back on CardputerZero mini screen with Esc",
+            ));
+        }
+        // Hold Esc 3s force home
+        "返回主页" | "回主页" | "回到主页" | "回到主界面" | "回桌面" | "返回主頁" | "回主頁"
+        | "回到主頁" | "go home" => {
+            return Some(cp0_semantic(
+                "cp0_home",
+                "",
+                "Return to CardputerZero APPLaunch home screen",
+            ));
+        }
+        // Bottom softkey menu bar shortcuts: keys 4, 5, 6, 7, 8 (slots 1..5 left to right)
+        "按4" | "按键4" | "按鍵4" | "菜单1" | "菜單1" | "第一个菜单" | "第一個菜單"
+        | "底部第一个" | "底部第一個" | "menu 1" | "softkey 1" => {
+            return Some(cp0_semantic("cp0_menu", "4", "Press CardputerZero bottom menu key 4"));
+        }
+        "按5" | "按键5" | "按鍵5" | "菜单2" | "菜單2" | "第二个菜单" | "第二個菜單"
+        | "底部第二个" | "底部第二個" | "menu 2" | "softkey 2" => {
+            return Some(cp0_semantic("cp0_menu", "5", "Press CardputerZero bottom menu key 5"));
+        }
+        "按6" | "按键6" | "按鍵6" | "菜单3" | "菜單3" | "第三个菜单" | "第三個菜單"
+        | "底部第三个" | "底部第三個" | "menu 3" | "softkey 3" => {
+            return Some(cp0_semantic("cp0_menu", "6", "Press CardputerZero bottom menu key 6"));
+        }
+        "按7" | "按键7" | "按鍵7" | "菜单4" | "菜單4" | "第四个菜单" | "第四個菜單"
+        | "底部第四个" | "底部第四個" | "menu 4" | "softkey 4" => {
+            return Some(cp0_semantic("cp0_menu", "7", "Press CardputerZero bottom menu key 7"));
+        }
+        "按8" | "按键8" | "按鍵8" | "菜单5" | "菜單5" | "第五个菜单" | "第五個菜單"
+        | "底部第五个" | "底部第五個" | "menu 5" | "softkey 5" => {
+            return Some(cp0_semantic("cp0_menu", "8", "Press CardputerZero bottom menu key 8"));
+        }
+        _ => {}
+    }
+
+    // Z: browse app list left (supports optional step count like "左翻两个", "往左翻3次", "app left 2")
+    const LEFT_PREFIXES: &[&str] = &[
+        "向左翻应用",
+        "往左翻应用",
+        "向左翻應用",
+        "往左翻應用",
+        "左翻应用",
+        "左翻應用",
+        "向左翻",
+        "往左翻",
+        "向左移",
+        "往左移",
+        "左翻",
+        "左移",
+        "翻左边",
+        "翻左邊",
+        "向左",
+        "往左",
+        "上一个应用",
+        "上一個應用",
+        "上一个",
+        "上一個",
+        "app left",
+        "prev app",
+        "previous app",
+        "swipe left",
+        "go left",
+        "left",
+    ];
+    for prefix in LEFT_PREFIXES {
+        if let Some(rest) = phrase.strip_prefix(prefix) {
+            if let Some(steps) = parse_small_count(rest) {
+                return Some(cp0_semantic(
+                    "cp0_app_left",
+                    steps.to_string(),
+                    "Browse CardputerZero app list left with Z",
+                ));
+            }
+        }
+    }
+
+    // C: browse app list right (supports optional step count like "右翻三个", "往右翻2下", "app right 3")
+    const RIGHT_PREFIXES: &[&str] = &[
+        "向右翻应用",
+        "往右翻应用",
+        "向右翻應用",
+        "往右翻應用",
+        "右翻应用",
+        "右翻應用",
+        "向右翻",
+        "往右翻",
+        "向右移",
+        "往右移",
+        "右翻",
+        "右移",
+        "翻右边",
+        "翻右邊",
+        "向右",
+        "往右",
+        "下一个应用",
+        "下一個應用",
+        "下一个",
+        "下一個",
+        "app right",
+        "next app",
+        "swipe right",
+        "go right",
+        "right",
+    ];
+    for prefix in RIGHT_PREFIXES {
+        if let Some(rest) = phrase.strip_prefix(prefix) {
+            if let Some(steps) = parse_small_count(rest) {
+                return Some(cp0_semantic(
+                    "cp0_app_right",
+                    steps.to_string(),
+                    "Browse CardputerZero app list right with C",
+                ));
+            }
+        }
+    }
+
+    None
 }
 
 pub(super) fn parse_browser(text: &str, active_window: Option<&WindowInfo>) -> Option<Update> {
@@ -396,6 +619,103 @@ mod tests {
         for text in ["select all", "刷新", "back", "forward", "查找"] {
             assert_eq!(parse_browser(text, Some(&window)), None);
             assert_eq!(parse_browser(text, None), None);
+        }
+    }
+
+    #[test]
+    fn cardputerzero_instant_phrases_cover_zc_app_nav_and_tab_enter_unlock() {
+        assert_eq!(
+            parse_cp0("左翻"),
+            Some(cp0_semantic(
+                "cp0_app_left",
+                "1",
+                "Browse CardputerZero app list left with Z",
+            ))
+        );
+        assert_eq!(
+            parse_cp0("往左翻两个"),
+            Some(cp0_semantic(
+                "cp0_app_left",
+                "2",
+                "Browse CardputerZero app list left with Z",
+            ))
+        );
+        assert_eq!(
+            parse_cp0("右翻3次！"),
+            Some(cp0_semantic(
+                "cp0_app_right",
+                "3",
+                "Browse CardputerZero app list right with C",
+            ))
+        );
+        assert_eq!(
+            parse_cp0("下一個應用"),
+            Some(cp0_semantic(
+                "cp0_app_right",
+                "1",
+                "Browse CardputerZero app list right with C",
+            ))
+        );
+        for unlock in ["解锁", "解锁屏幕。", "解鎖螢幕", "unlock screen"] {
+            assert_eq!(
+                parse_cp0(unlock),
+                Some(cp0_semantic(
+                    "cp0_unlock",
+                    "",
+                    "Unlock CardputerZero screen with Tab then Enter",
+                )),
+                "{unlock}"
+            );
+        }
+        assert_eq!(
+            parse_cp0("锁屏"),
+            Some(cp0_semantic(
+                "cp0_lock",
+                "",
+                "Lock CardputerZero screen by holding Tab",
+            ))
+        );
+        assert_eq!(
+            parse_cp0("打开它"),
+            Some(cp0_semantic(
+                "cp0_enter",
+                "",
+                "Open highlighted CardputerZero app with Enter",
+            ))
+        );
+        assert_eq!(
+            parse_cp0("返回"),
+            Some(cp0_semantic(
+                "cp0_back",
+                "",
+                "Go back on CardputerZero mini screen with Esc",
+            ))
+        );
+        assert_eq!(
+            parse_cp0("返回主页"),
+            Some(cp0_semantic(
+                "cp0_home",
+                "",
+                "Return to CardputerZero APPLaunch home screen",
+            ))
+        );
+        for (phrase, key) in [
+            ("按4", "4"),
+            ("底部第一个", "4"),
+            ("菜单2", "5"),
+            ("按6", "6"),
+            ("第四个菜单", "7"),
+            ("按8", "8"),
+        ] {
+            assert_eq!(
+                parse_cp0(phrase),
+                Some(cp0_semantic(
+                    "cp0_menu",
+                    key,
+                    &format!("Press CardputerZero bottom menu key {key}"),
+                )),
+                "{phrase}"
+            );
         }
     }
 }

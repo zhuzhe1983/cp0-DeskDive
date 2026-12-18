@@ -184,6 +184,37 @@ fn describe_update(update: &Update) -> Option<String> {
                 "focus_window" => format!("切换 {t}"),
                 "clipboard_paste" if t.is_empty() => "粘贴".into(),
                 "clipboard_paste" => format!("粘贴 {t}"),
+                "cp0_app_left" => {
+                    let n = t.parse::<u32>().unwrap_or(1).clamp(1, 12);
+                    if n > 1 {
+                        format!("应用左翻 ×{n} (Z)")
+                    } else {
+                        "应用左翻 (Z)".into()
+                    }
+                }
+                "cp0_app_right" => {
+                    let n = t.parse::<u32>().unwrap_or(1).clamp(1, 12);
+                    if n > 1 {
+                        format!("应用右翻 ×{n} (C)")
+                    } else {
+                        "应用右翻 (C)".into()
+                    }
+                }
+                "cp0_unlock" => "解锁屏幕 (Tab+Enter)".into(),
+                "cp0_lock" => "锁定屏幕 (长按Tab)".into(),
+                "cp0_enter" => "打开应用 (Enter)".into(),
+                "cp0_back" => "返回 (Esc)".into(),
+                "cp0_home" => "返回主页 (长按Esc)".into(),
+                "cp0_menu" => match t.as_str() {
+                    "4" => "底部菜单1 (按键4)".into(),
+                    "5" => "底部菜单2 (按键5)".into(),
+                    "6" => "底部菜单3 (按键6)".into(),
+                    "7" => "底部菜单4 (按键7)".into(),
+                    "8" => "底部菜单5 (按键8)".into(),
+                    _ => format!("底部菜单 ({t})"),
+                },
+                "cp0_key" => format!("小屏按键 {t}"),
+                "cp0_text" => format!("小屏输入 {t}"),
                 _ if t.is_empty() => collapse(intent),
                 _ => format!("{} {t}", collapse(intent)),
             };

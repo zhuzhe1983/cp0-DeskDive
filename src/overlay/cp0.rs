@@ -38,7 +38,7 @@ use super::*;
 use crate::desktop::cp0::{FbInfo, detect_mini_fb};
 
 const MINI_HUD_X: usize = 16;
-const MINI_HUD_Y: usize = 2;
+const MINI_HUD_Y: usize = 22;
 const MINI_HUD_W: u32 = 288;
 const MINI_HUD_H: u32 = 44;
 
@@ -47,6 +47,7 @@ const EXT_HUD_H: u32 = 52;
 const EXT_HUD_TOP_MARGIN: i32 = 4;
 
 const ANIM_TICK: Duration = Duration::from_millis(100);
+const MINI_TOAST_DURATION: Duration = Duration::from_millis(2400);
 const IDLE_PLACEHOLDER: &str = "等待语音或指令...";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1147,7 +1148,11 @@ enum Cmd {
 
 fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
     let mut renderer = CardRenderer::new();
-    let mut fb = if enable_mini { FbStatusBar::open() } else { None };
+    // Connect the Wayland composited overlay FIRST. When the Wayland extension screen
+    // is available, it composites DeskDive's floating HUD tear-free with zero flicker;
+    // drawing directly onto raw `/dev/fb0` simultaneously would fight LVGL apps (APPLaunch,
+    // Store, etc.) because `/dev/fb0` has no compositor. Only open `/dev/fb0` fallback when
+    // Wayland overlay is unavailable (or explicitly forced via `DESKDIVE_HUD_MINI=1`).
     #[cfg(feature = "wayland")]
     let mut wl = if enable_ext {
         wayland_bar::WaylandStatusBar::connect()
@@ -1157,11 +1162,25 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
     #[cfg(not(feature = "wayland"))]
     let _ = enable_ext;
 
+    let force_mini_fb = std::env::var("DESKDIVE_HUD_MINI")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    #[cfg(feature = "wayland")]
+    let use_mini_fb = enable_mini && (wl.is_none() || force_mini_fb);
+    #[cfg(not(feature = "wayland"))]
+    let use_mini_fb = enable_mini || force_mini_fb;
+
+    let mut fb = if use_mini_fb { FbStatusBar::open() } else { None };
+
     let mut state = PillState::Terminated;
     let mut phase: Option<HudPhase> = None;
     let mut display = HudDisplayState::default();
     let mut hidden_for_capture = false;
     let started = StdInstant::now();
+    // In standalone `/dev/fb0` fallback mode, only display transiently during active turns
+    // or for `MINI_TOAST_DURATION` after a command/state change, then restore `/dev/fb0`
+    // cleanly so LVGL apps own the framebuffer without fighting or flickering.
+    let mut fb_visible_until: Option<StdInstant> = None;
 
     let pulse_now = |t0: StdInstant| -> f32 {
         let secs = t0.elapsed().as_secs_f32();
@@ -1174,7 +1193,9 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
                       state: &PillState,
                       phase: Option<HudPhase>,
                       display: &HudDisplayState,
-                      hidden: bool| {
+                      hidden: bool,
+                      fb_deadline: Option<StdInstant>,
+                      fb_event_redraw: bool| {
         if hidden || *state == PillState::Terminated {
             if let Some(b) = fb.as_mut() {
                 b.hide();
@@ -1186,18 +1207,42 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
             return;
         }
         let pulse = pulse_now(started);
-        if let Some(b) = fb.as_mut() {
-            b.draw(renderer, state, phase, display, pulse);
-        }
         #[cfg(feature = "wayland")]
         if let Some(w) = wl.as_mut() {
             w.draw(renderer, state, phase, display, pulse);
         }
+        if let Some(b) = fb.as_mut() {
+            let fb_should_show = *state == PillState::Running
+                || matches!(state, PillState::Reviewing(_) | PillState::Editing)
+                || fb_deadline.is_some_and(|until| StdInstant::now() < until);
+            if fb_should_show {
+                // Only repaint `/dev/fb0` on real state/command updates (not every 100ms pulse
+                // tick) so LVGL never fights with high-frequency direct framebuffer writes.
+                if fb_event_redraw || !b.visible {
+                    b.draw(renderer, state, phase, display, 0.5);
+                }
+            } else {
+                b.hide();
+            }
+        }
     };
 
     loop {
+        #[cfg(feature = "wayland")]
+        let has_wl = wl.is_some();
+        #[cfg(not(feature = "wayland"))]
+        let has_wl = false;
+
         let timeout = if !hidden_for_capture && state != PillState::Terminated {
-            ANIM_TICK
+            if has_wl {
+                ANIM_TICK
+            } else if let Some(until) = fb_visible_until {
+                until
+                    .saturating_duration_since(StdInstant::now())
+                    .clamp(Duration::from_millis(50), Duration::from_millis(500))
+            } else {
+                Duration::from_secs(1)
+            }
         } else {
             Duration::from_secs(1)
         };
@@ -1213,6 +1258,7 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
                 }
                 display.on_present(generation_id, &next, command);
                 state = next;
+                fb_visible_until = Some(StdInstant::now() + MINI_TOAST_DURATION);
                 render_all(
                     &mut renderer,
                     &mut fb,
@@ -1222,11 +1268,14 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
                     phase,
                     &display,
                     hidden_for_capture,
+                    fb_visible_until,
+                    true,
                 );
                 let _ = ack.send(());
             }
             Ok(Cmd::Phase(next_phase)) => {
                 phase = next_phase;
+                fb_visible_until = Some(StdInstant::now() + MINI_TOAST_DURATION);
                 render_all(
                     &mut renderer,
                     &mut fb,
@@ -1236,10 +1285,13 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
                     phase,
                     &display,
                     hidden_for_capture,
+                    fb_visible_until,
+                    true,
                 );
             }
             Ok(Cmd::Action(action)) => {
                 display.on_action(action);
+                fb_visible_until = Some(StdInstant::now() + MINI_TOAST_DURATION);
                 render_all(
                     &mut renderer,
                     &mut fb,
@@ -1249,10 +1301,13 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
                     phase,
                     &display,
                     hidden_for_capture,
+                    fb_visible_until,
+                    true,
                 );
             }
             Ok(Cmd::Partial(text)) => {
                 display.on_partial(text);
+                fb_visible_until = Some(StdInstant::now() + MINI_TOAST_DURATION);
                 render_all(
                     &mut renderer,
                     &mut fb,
@@ -1262,6 +1317,8 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
                     phase,
                     &display,
                     hidden_for_capture,
+                    fb_visible_until,
+                    true,
                 );
             }
             Ok(Cmd::Hide { ack }) => {
@@ -1287,12 +1344,17 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
                     phase,
                     &display,
                     hidden_for_capture,
+                    fb_visible_until,
+                    true,
                 );
                 let _ = ack.send(());
             }
             Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
                 if !hidden_for_capture && state != PillState::Terminated {
+                    if fb_visible_until.is_some_and(|until| StdInstant::now() >= until) {
+                        fb_visible_until = None;
+                    }
                     render_all(
                         &mut renderer,
                         &mut fb,
@@ -1302,6 +1364,8 @@ fn worker_loop(rx: Receiver<Cmd>, enable_mini: bool, enable_ext: bool) {
                         phase,
                         &display,
                         hidden_for_capture,
+                        fb_visible_until,
+                        false,
                     );
                 }
             }

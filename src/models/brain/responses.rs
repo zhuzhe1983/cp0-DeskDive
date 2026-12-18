@@ -354,8 +354,12 @@ impl Responses {
             // Preserve optional arguments such as click.button and inspect.target.
             tool["strict"] = json!(false);
         }
+        let instructions = match tools::cp0_instructions() {
+            Some(cp0) => format!("{INSTRUCTIONS}\n\n{cp0}"),
+            None => INSTRUCTIONS.to_owned(),
+        };
         let mut body = json!({
-            "model":self.model, "instructions":INSTRUCTIONS, "stream":true,
+            "model":self.model, "instructions":instructions, "stream":true,
             "tools":tools, "input":history.iter().chain(turn).collect::<Vec<_>>(),
         });
         if let Some(effort) = &self.reasoning_effort {

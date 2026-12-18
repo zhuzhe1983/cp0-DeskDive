@@ -11,13 +11,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
 use futures::{FutureExt, StreamExt, stream};
@@ -470,20 +471,523 @@ enum ObsSource {
     Dual { inner_id: Option<u64>, geom: DualGeometry },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DualFocus {
+    Mini,
+    Ext,
+}
+
+// ---------------------------------------------------------------------------
+// CardputerZero internal keyboard (`/dev/input/cardputer-zero-internal`) evdev
+// injection so DeskDive can directly control APPLaunch, lock screen, and all
+// mini-screen apps (Z/C browse, Tab+Enter unlock, Enter open, Esc back, text).
+// ---------------------------------------------------------------------------
+
+const EV_SYN: u16 = 0x00;
+const EV_KEY: u16 = 0x01;
+const SYN_REPORT: u16 = 0x00;
+
+const KEY_ESC: u16 = 1;
+const KEY_1: u16 = 2;
+const KEY_2: u16 = 3;
+const KEY_3: u16 = 4;
+const KEY_4: u16 = 5;
+const KEY_5: u16 = 6;
+const KEY_6: u16 = 7;
+const KEY_7: u16 = 8;
+const KEY_8: u16 = 9;
+const KEY_9: u16 = 10;
+const KEY_0: u16 = 11;
+const KEY_MINUS: u16 = 12;
+const KEY_EQUAL: u16 = 13;
+const KEY_BACKSPACE: u16 = 14;
+const KEY_TAB: u16 = 15;
+const KEY_Q: u16 = 16;
+const KEY_W: u16 = 17;
+const KEY_E: u16 = 18;
+const KEY_R: u16 = 19;
+const KEY_T: u16 = 20;
+const KEY_Y: u16 = 21;
+const KEY_U: u16 = 22;
+const KEY_I: u16 = 23;
+const KEY_O: u16 = 24;
+const KEY_P: u16 = 25;
+const KEY_LEFTBRACE: u16 = 26;
+const KEY_RIGHTBRACE: u16 = 27;
+const KEY_ENTER: u16 = 28;
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_A: u16 = 30;
+const KEY_S: u16 = 31;
+const KEY_D: u16 = 32;
+const KEY_F: u16 = 33;
+const KEY_G: u16 = 34;
+const KEY_H: u16 = 35;
+const KEY_J: u16 = 36;
+const KEY_K: u16 = 37;
+const KEY_L: u16 = 38;
+const KEY_SEMICOLON: u16 = 39;
+const KEY_APOSTROPHE: u16 = 40;
+const KEY_GRAVE: u16 = 41;
+const KEY_LEFTSHIFT: u16 = 42;
+const KEY_BACKSLASH: u16 = 43;
+const KEY_Z: u16 = 44;
+const KEY_X: u16 = 45;
+const KEY_C: u16 = 46;
+const KEY_V: u16 = 47;
+const KEY_B: u16 = 48;
+const KEY_N: u16 = 49;
+const KEY_M: u16 = 50;
+const KEY_COMMA: u16 = 51;
+const KEY_DOT: u16 = 52;
+const KEY_SLASH: u16 = 53;
+const KEY_LEFTALT: u16 = 56;
+const KEY_SPACE: u16 = 57;
+const KEY_F1: u16 = 59;
+const KEY_F11: u16 = 87;
+const KEY_F12: u16 = 88;
+const KEY_HOME: u16 = 102;
+const KEY_UP: u16 = 103;
+const KEY_PAGEUP: u16 = 104;
+const KEY_LEFT: u16 = 105;
+const KEY_RIGHT: u16 = 106;
+const KEY_END: u16 = 107;
+const KEY_DOWN: u16 = 108;
+const KEY_PAGEDOWN: u16 = 109;
+const KEY_INSERT: u16 = 110;
+const KEY_DELETE: u16 = 111;
+const KEY_LEFTMETA: u16 = 125;
+
+/// Locate CardputerZero's internal hardware keyboard evdev node (`tca8418c`).
+pub fn discover_cp0_keyboard() -> Option<PathBuf> {
+    let symlink = PathBuf::from("/dev/input/cardputer-zero-internal");
+    if symlink.exists() {
+        return Some(symlink);
+    }
+    let entries = fs::read_dir("/sys/class/input").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("event") {
+            continue;
+        }
+        let dev_name = fs::read_to_string(entry.path().join("device/name")).unwrap_or_default();
+        if dev_name.trim().to_ascii_lowercase().contains("tca8418") {
+            let dev = PathBuf::from("/dev/input").join(name_str);
+            if dev.exists() {
+                return Some(dev);
+            }
+        }
+    }
+    None
+}
+
+pub fn cp0_keyboard_writable() -> bool {
+    discover_cp0_keyboard()
+        .and_then(|p| OpenOptions::new().write(true).open(p).ok())
+        .is_some()
+}
+
+fn encode_input_event(kind: u16, code: u16, value: i32) -> Vec<u8> {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let sec = dur.as_secs() as isize;
+    let usec = dur.subsec_micros() as isize;
+    let mut buf = Vec::with_capacity(std::mem::size_of::<isize>() * 2 + 8);
+    buf.extend_from_slice(&sec.to_ne_bytes());
+    buf.extend_from_slice(&usec.to_ne_bytes());
+    buf.extend_from_slice(&kind.to_ne_bytes());
+    buf.extend_from_slice(&code.to_ne_bytes());
+    buf.extend_from_slice(&value.to_ne_bytes());
+    buf
+}
+
+fn write_evkey(file: &mut File, code: u16, value: i32) -> Result<(), DesktopError> {
+    let ev = encode_input_event(EV_KEY, code, value);
+    let syn = encode_input_event(EV_SYN, SYN_REPORT, 0);
+    file.write_all(&ev)
+        .and_then(|()| file.write_all(&syn))
+        .map_err(|e| DesktopError::Backend(format!("evdev key injection failed: {e}")))
+}
+
+fn key_name_to_evdev(name: &str) -> Option<(u16, bool)> {
+    let trimmed = name.trim();
+    if trimmed.len() == 1 {
+        let ch = trimmed.chars().next().unwrap();
+        return ascii_char_to_evdev(ch);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let code = match lower.as_str() {
+        "esc" | "escape" => KEY_ESC,
+        "enter" | "return" | "ok" => KEY_ENTER,
+        "tab" => KEY_TAB,
+        "space" | "spacebar" => KEY_SPACE,
+        "backspace" | "bksp" => KEY_BACKSPACE,
+        "delete" | "del" => KEY_DELETE,
+        "insert" | "ins" => KEY_INSERT,
+        "home" => KEY_HOME,
+        "end" => KEY_END,
+        "pageup" | "page_up" | "pgup" => KEY_PAGEUP,
+        "pagedown" | "page_down" | "pgdn" => KEY_PAGEDOWN,
+        "left" | "arrowleft" => KEY_LEFT,
+        "right" | "arrowright" => KEY_RIGHT,
+        "up" | "arrowup" => KEY_UP,
+        "down" | "arrowdown" => KEY_DOWN,
+        "ctrl" | "control" | "lctrl" => KEY_LEFTCTRL,
+        "shift" | "lshift" => KEY_LEFTSHIFT,
+        "alt" | "option" | "lalt" => KEY_LEFTALT,
+        "meta" | "super" | "cmd" | "command" | "win" => KEY_LEFTMETA,
+        "f11" => KEY_F11,
+        "f12" => KEY_F12,
+        other => {
+            if let Some(num) = other.strip_prefix('f').and_then(|n| n.parse::<u16>().ok())
+                && (1..=10).contains(&num)
+            {
+                KEY_F1 + (num - 1)
+            } else {
+                return None;
+            }
+        }
+    };
+    Some((code, false))
+}
+
+fn ascii_char_to_evdev(ch: char) -> Option<(u16, bool)> {
+    let pair = match ch {
+        'a' => (KEY_A, false),
+        'b' => (KEY_B, false),
+        'c' => (KEY_C, false),
+        'd' => (KEY_D, false),
+        'e' => (KEY_E, false),
+        'f' => (KEY_F, false),
+        'g' => (KEY_G, false),
+        'h' => (KEY_H, false),
+        'i' => (KEY_I, false),
+        'j' => (KEY_J, false),
+        'k' => (KEY_K, false),
+        'l' => (KEY_L, false),
+        'm' => (KEY_M, false),
+        'n' => (KEY_N, false),
+        'o' => (KEY_O, false),
+        'p' => (KEY_P, false),
+        'q' => (KEY_Q, false),
+        'r' => (KEY_R, false),
+        's' => (KEY_S, false),
+        't' => (KEY_T, false),
+        'u' => (KEY_U, false),
+        'v' => (KEY_V, false),
+        'w' => (KEY_W, false),
+        'x' => (KEY_X, false),
+        'y' => (KEY_Y, false),
+        'z' => (KEY_Z, false),
+        'A'..='Z' => {
+            let (code, _) = ascii_char_to_evdev(ch.to_ascii_lowercase())?;
+            (code, true)
+        }
+        '1' => (KEY_1, false),
+        '2' => (KEY_2, false),
+        '3' => (KEY_3, false),
+        '4' => (KEY_4, false),
+        '5' => (KEY_5, false),
+        '6' => (KEY_6, false),
+        '7' => (KEY_7, false),
+        '8' => (KEY_8, false),
+        '9' => (KEY_9, false),
+        '0' => (KEY_0, false),
+        '!' => (KEY_1, true),
+        '@' => (KEY_2, true),
+        '#' => (KEY_3, true),
+        '$' => (KEY_4, true),
+        '%' => (KEY_5, true),
+        '^' => (KEY_6, true),
+        '&' => (KEY_7, true),
+        '*' => (KEY_8, true),
+        '(' => (KEY_9, true),
+        ')' => (KEY_0, true),
+        '-' => (KEY_MINUS, false),
+        '_' => (KEY_MINUS, true),
+        '=' => (KEY_EQUAL, false),
+        '+' => (KEY_EQUAL, true),
+        '[' => (KEY_LEFTBRACE, false),
+        '{' => (KEY_LEFTBRACE, true),
+        ']' => (KEY_RIGHTBRACE, false),
+        '}' => (KEY_RIGHTBRACE, true),
+        '\\' => (KEY_BACKSLASH, false),
+        '|' => (KEY_BACKSLASH, true),
+        ';' => (KEY_SEMICOLON, false),
+        ':' => (KEY_SEMICOLON, true),
+        '\'' => (KEY_APOSTROPHE, false),
+        '"' => (KEY_APOSTROPHE, true),
+        '`' => (KEY_GRAVE, false),
+        '~' => (KEY_GRAVE, true),
+        ',' => (KEY_COMMA, false),
+        '<' => (KEY_COMMA, true),
+        '.' => (KEY_DOT, false),
+        '>' => (KEY_DOT, true),
+        '/' => (KEY_SLASH, false),
+        '?' => (KEY_SLASH, true),
+        ' ' => (KEY_SPACE, false),
+        '\n' | '\r' => (KEY_ENTER, false),
+        '\t' => (KEY_TAB, false),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+fn open_cp0_keyboard() -> Result<File, DesktopError> {
+    let path = discover_cp0_keyboard().ok_or_else(|| {
+        DesktopError::Unavailable(
+            "CardputerZero internal keyboard (/dev/input/cardputer-zero-internal) not found".into(),
+        )
+    })?;
+    OpenOptions::new().write(true).open(&path).map_err(|e| {
+        DesktopError::Unavailable(format!(
+            "cannot open {} for key injection ({e}); ensure user is in 'input' group",
+            path.display()
+        ))
+    })
+}
+
+fn sleep_cancellable(ms: u64, token: &CancellationToken) -> bool {
+    let mut rem = ms;
+    while rem > 0 {
+        if token.is_cancelled() {
+            return false;
+        }
+        let step = rem.min(40);
+        std::thread::sleep(Duration::from_millis(step));
+        rem -= step;
+    }
+    !token.is_cancelled()
+}
+
+fn tap_evkey(file: &mut File, code: u16, hold_ms: u64, token: &CancellationToken) -> Result<(), DesktopError> {
+    write_evkey(file, code, 1)?;
+    let _ = sleep_cancellable(hold_ms, token);
+    write_evkey(file, code, 0)?;
+    if token.is_cancelled() {
+        return Err(DesktopError::Cancelled);
+    }
+    Ok(())
+}
+
+pub fn inject_cp0_chord(chord: &[String], token: &CancellationToken) -> Result<(), DesktopError> {
+    if chord.is_empty() {
+        return Err(DesktopError::InvalidInput("empty key chord".into()));
+    }
+    let mut file = open_cp0_keyboard()?;
+    let mut codes = Vec::with_capacity(chord.len() + 1);
+    for key in chord {
+        let (code, shift) = key_name_to_evdev(key).ok_or_else(|| {
+            DesktopError::InvalidInput(format!("unsupported CardputerZero key '{key}'"))
+        })?;
+        if shift && !codes.contains(&KEY_LEFTSHIFT) {
+            codes.push(KEY_LEFTSHIFT);
+        }
+        codes.push(code);
+    }
+    for &code in &codes {
+        write_evkey(&mut file, code, 1)?;
+    }
+    let ok = sleep_cancellable(50, token);
+    for &code in codes.iter().rev() {
+        let _ = write_evkey(&mut file, code, 0);
+    }
+    if !ok {
+        return Err(DesktopError::Cancelled);
+    }
+    Ok(())
+}
+
+pub fn inject_cp0_text(text: &str, token: &CancellationToken) -> Result<(), DesktopError> {
+    let mut file = open_cp0_keyboard()?;
+    for ch in text.chars() {
+        if token.is_cancelled() {
+            return Err(DesktopError::Cancelled);
+        }
+        let Some((code, shift)) = ascii_char_to_evdev(ch) else {
+            continue;
+        };
+        if shift {
+            write_evkey(&mut file, KEY_LEFTSHIFT, 1)?;
+        }
+        write_evkey(&mut file, code, 1)?;
+        let ok = sleep_cancellable(25, token);
+        let _ = write_evkey(&mut file, code, 0);
+        if shift {
+            let _ = write_evkey(&mut file, KEY_LEFTSHIFT, 0);
+        }
+        if !ok {
+            return Err(DesktopError::Cancelled);
+        }
+        if !sleep_cancellable(25, token) {
+            return Err(DesktopError::Cancelled);
+        }
+    }
+    Ok(())
+}
+
+fn parse_step_count(target: &str) -> u32 {
+    target
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .unwrap_or(1)
+        .clamp(1, 12)
+}
+
+/// Execute a CardputerZero-native hardware semantic action directly via
+/// `/dev/input/cardputer-zero-internal` (APPLaunch, lock screen, mini-screen apps).
+pub async fn execute_cp0_semantic(
+    intent: &str,
+    target: &str,
+    token: CancellationToken,
+) -> Result<(), DesktopError> {
+    let intent = intent.to_ascii_lowercase();
+    let target = target.trim().to_owned();
+    tokio::task::spawn_blocking(move || match intent.as_str() {
+        "cp0_app_left" => {
+            let steps = parse_step_count(&target);
+            let mut file = open_cp0_keyboard()?;
+            for i in 0..steps {
+                tap_evkey(&mut file, KEY_Z, 50, &token)?;
+                if i + 1 < steps && !sleep_cancellable(140, &token) {
+                    return Err(DesktopError::Cancelled);
+                }
+            }
+            let _ = sleep_cancellable(160, &token);
+            Ok(())
+        }
+        "cp0_app_right" => {
+            let steps = parse_step_count(&target);
+            let mut file = open_cp0_keyboard()?;
+            for i in 0..steps {
+                tap_evkey(&mut file, KEY_C, 50, &token)?;
+                if i + 1 < steps && !sleep_cancellable(140, &token) {
+                    return Err(DesktopError::Cancelled);
+                }
+            }
+            let _ = sleep_cancellable(160, &token);
+            Ok(())
+        }
+        "cp0_unlock" => {
+            // CardputerZero APPLaunch lockscreen sequence:
+            // "Press TAB to unlock" -> "Press ENTER to unlock" -> unlock.
+            let mut file = open_cp0_keyboard()?;
+            tap_evkey(&mut file, KEY_TAB, 55, &token)?;
+            if !sleep_cancellable(280, &token) {
+                return Err(DesktopError::Cancelled);
+            }
+            tap_evkey(&mut file, KEY_ENTER, 55, &token)?;
+            let _ = sleep_cancellable(260, &token);
+            Ok(())
+        }
+        "cp0_lock" => {
+            // CardputerZero APPLaunch lock sequence: "Hold TAB for 3s to lock".
+            let mut file = open_cp0_keyboard()?;
+            tap_evkey(&mut file, KEY_TAB, 3250, &token)?;
+            let _ = sleep_cancellable(250, &token);
+            Ok(())
+        }
+        "cp0_enter" => {
+            let mut file = open_cp0_keyboard()?;
+            tap_evkey(&mut file, KEY_ENTER, 55, &token)?;
+            let _ = sleep_cancellable(220, &token);
+            Ok(())
+        }
+        "cp0_back" => {
+            let mut file = open_cp0_keyboard()?;
+            tap_evkey(&mut file, KEY_ESC, 55, &token)?;
+            let _ = sleep_cancellable(200, &token);
+            Ok(())
+        }
+        "cp0_home" => {
+            // APPLaunch force home: hold ESC for 3s.
+            let mut file = open_cp0_keyboard()?;
+            tap_evkey(&mut file, KEY_ESC, 3250, &token)?;
+            let _ = sleep_cancellable(250, &token);
+            Ok(())
+        }
+        "cp0_menu" => {
+            // CardputerZero mini-LCD bottom softkey bar maps left-to-right items 1..5
+            // directly to hardware number keys 4, 5, 6, 7, 8.
+            let code = match target.as_str() {
+                "4" => KEY_4,
+                "5" => KEY_5,
+                "6" => KEY_6,
+                "7" => KEY_7,
+                "8" => KEY_8,
+                other => {
+                    return Err(DesktopError::InvalidInput(format!(
+                        "cp0_menu expects hardware key \"4\"..\"8\" (1st..5th bottom menu item), got '{other}'"
+                    )));
+                }
+            };
+            let mut file = open_cp0_keyboard()?;
+            tap_evkey(&mut file, code, 55, &token)?;
+            let _ = sleep_cancellable(200, &token);
+            Ok(())
+        }
+        "cp0_key" => {
+            let parts: Vec<String> = target
+                .split('+')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            inject_cp0_chord(&parts, &token)?;
+            let _ = sleep_cancellable(140, &token);
+            Ok(())
+        }
+        "cp0_text" => {
+            inject_cp0_text(&target, &token)?;
+            let _ = sleep_cancellable(140, &token);
+            Ok(())
+        }
+        _ => Err(DesktopError::InvalidInput(format!(
+            "unsupported CardputerZero intent '{intent}'"
+        ))),
+    })
+    .await
+    .map_err(|e| DesktopError::Backend(format!("cp0 input worker failed: {e}")))?
+}
+
+fn is_cp0_nav_chord(chord: &[String]) -> bool {
+    chord.len() == 1
+        && matches!(
+            chord[0].trim().to_ascii_lowercase().as_str(),
+            "z" | "c" | "tab" | "enter" | "return" | "esc" | "escape" | "up" | "down" | "left" | "right"
+        )
+}
+
 pub struct Cp0Desktop {
     mode: ScreenMode,
     inner: Option<Arc<dyn DesktopBackend>>,
     seq: AtomicU64,
     history: Mutex<HashMap<u64, ObsSource>>,
+    last_focus: Mutex<DualFocus>,
 }
 
 impl Cp0Desktop {
     pub fn new(mode: ScreenMode, inner: Option<Arc<dyn DesktopBackend>>) -> Self {
+        let initial_focus = match mode {
+            ScreenMode::Mini => DualFocus::Mini,
+            ScreenMode::Ext => DualFocus::Ext,
+            ScreenMode::Both => {
+                if inner.as_ref().is_some_and(|d| d.capabilities().input_injection) {
+                    DualFocus::Ext
+                } else {
+                    DualFocus::Mini
+                }
+            }
+        };
         Self {
             mode,
             inner,
             seq: AtomicU64::new(0),
             history: Mutex::new(HashMap::new()),
+            last_focus: Mutex::new(initial_focus),
         }
     }
 
@@ -565,7 +1069,7 @@ impl Cp0Desktop {
         let my0 = f64::from(geom.mini.y);
         if py >= my0 {
             return Err(DesktopError::Unavailable(
-                "mini-screen (/dev/fb0) is capture-only; pointer actions target the upper ext-screen".into(),
+                "CardputerZero mini LCD (bottom half) has no mouse pointer; use semantic_action cp0_app_left (Z), cp0_app_right (C), cp0_enter (Enter), cp0_back (Esc), or cp0_unlock (Tab+Enter)".into(),
             ));
         }
         Err(DesktopError::InvalidInput(
@@ -706,51 +1210,108 @@ impl DesktopBackend for Cp0Desktop {
                 .get(&observation_id)
                 .ok_or(DesktopError::StaleObservation(observation_id))?;
 
-            let Some(inner) = &self.inner else {
-                return Err(DesktopError::Unavailable(
-                    "desktop input injection is unavailable without an active X11 display".into(),
-                ));
-            };
-            match src {
-                ObsSource::MiniOnly => Err(DesktopError::Unavailable(
-                    "mini-screen (/dev/fb0) is capture-only; use ext-screen with X11 for desktop control".into(),
-                )),
-                ObsSource::ExtOnly { inner_id } => {
-                    let Some(iid) = inner_id else {
+            let apply_cp0_kbd = |prim: Primitive, token: CancellationToken| async move {
+                let started_at = Instant::now();
+                match prim {
+                    Primitive::Key { chord } => {
+                        tokio::task::spawn_blocking(move || inject_cp0_chord(&chord, &token))
+                            .await
+                            .map_err(|e| DesktopError::Backend(format!("evdev join: {e}")))??;
+                    }
+                    Primitive::Text(text) => {
+                        tokio::task::spawn_blocking(move || inject_cp0_text(&text, &token))
+                            .await
+                            .map_err(|e| DesktopError::Backend(format!("evdev join: {e}")))??;
+                    }
+                    _ => {
                         return Err(DesktopError::Unavailable(
-                            "extension framebuffer fallback is capture-only".into(),
+                            "CardputerZero mini LCD has no mouse pointer; use keyboard keys (z/c/Enter/Esc/Tab) or cp0_* semantic actions".into(),
                         ));
-                    };
-                    inner.apply(iid, primitive, cancellation_token).await
+                    }
+                }
+                Ok(Receipt {
+                    observation_id,
+                    started_at,
+                    completed_at: Instant::now(),
+                })
+            };
+
+            match src {
+                ObsSource::MiniOnly => {
+                    *self.last_focus.lock().unwrap() = DualFocus::Mini;
+                    apply_cp0_kbd(primitive, cancellation_token).await
+                }
+                ObsSource::ExtOnly { inner_id } => {
+                    if let (Some(inner), Some(iid)) = (&self.inner, inner_id)
+                        && inner.capabilities().input_injection
+                    {
+                        *self.last_focus.lock().unwrap() = DualFocus::Ext;
+                        return inner.apply(iid, primitive, cancellation_token).await;
+                    }
+                    if matches!(primitive, Primitive::Key { .. } | Primitive::Text(_))
+                        && cp0_keyboard_writable()
+                    {
+                        return apply_cp0_kbd(primitive, cancellation_token).await;
+                    }
+                    Err(DesktopError::Unavailable(
+                        "extension display pointer injection is unavailable without X11/XWayland".into(),
+                    ))
                 }
                 ObsSource::Dual { inner_id, geom } => {
-                    let Some(iid) = inner_id else {
+                    let is_kbd = matches!(primitive, Primitive::Key { .. } | Primitive::Text(_));
+                    let focus = *self.last_focus.lock().unwrap();
+                    let inner_ok = self
+                        .inner
+                        .as_ref()
+                        .is_some_and(|d| d.capabilities().input_injection)
+                        && inner_id.is_some();
+                    if is_kbd {
+                        let prefer_mini = !inner_ok
+                            || focus == DualFocus::Mini
+                            || matches!(&primitive, Primitive::Key { chord } if is_cp0_nav_chord(chord) && focus != DualFocus::Ext);
+                        if prefer_mini && cp0_keyboard_writable() {
+                            return apply_cp0_kbd(primitive, cancellation_token).await;
+                        }
+                    }
+                    let (Some(inner), Some(iid)) = (&self.inner, inner_id) else {
                         return Err(DesktopError::Unavailable(
-                            "extension framebuffer fallback is capture-only".into(),
+                            "extension desktop input injection is unavailable; use cp0_* semantic actions for mini LCD".into(),
                         ));
                     };
                     let mapped = match primitive {
-                        Primitive::Move { point } => Primitive::Move {
-                            point: Self::map_dual_point(point, geom)?,
-                        },
+                        Primitive::Move { point } => {
+                            let p = Self::map_dual_point(point, geom)?;
+                            *self.last_focus.lock().unwrap() = DualFocus::Ext;
+                            Primitive::Move { point: p }
+                        }
                         Primitive::Click {
                             point,
                             button,
                             count,
-                        } => Primitive::Click {
-                            point: Self::map_dual_point(point, geom)?,
-                            button,
-                            count,
-                        },
-                        Primitive::Drag { from, to, button } => Primitive::Drag {
-                            from: Self::map_dual_point(from, geom)?,
-                            to: Self::map_dual_point(to, geom)?,
-                            button,
-                        },
-                        Primitive::Scroll { target, delta } => Primitive::Scroll {
-                            target: Self::map_dual_point(target, geom)?,
-                            delta,
-                        },
+                        } => {
+                            let p = Self::map_dual_point(point, geom)?;
+                            *self.last_focus.lock().unwrap() = DualFocus::Ext;
+                            Primitive::Click {
+                                point: p,
+                                button,
+                                count,
+                            }
+                        }
+                        Primitive::Drag { from, to, button } => {
+                            let f = Self::map_dual_point(from, geom)?;
+                            let t = Self::map_dual_point(to, geom)?;
+                            *self.last_focus.lock().unwrap() = DualFocus::Ext;
+                            Primitive::Drag {
+                                from: f,
+                                to: t,
+                                button,
+                            }
+                        }
+                        Primitive::Scroll { target, delta } => {
+                            let t = Self::map_dual_point(target, geom)?;
+                            *self.last_focus.lock().unwrap() = DualFocus::Ext;
+                            Primitive::Scroll { target: t, delta }
+                        }
                         other => other,
                     };
                     inner.apply(iid, mapped, cancellation_token).await
@@ -781,10 +1342,11 @@ impl DesktopBackend for Cp0Desktop {
 
     fn capabilities(&self) -> Capabilities {
         let inner_caps = self.inner.as_ref().map(|d| d.capabilities()).unwrap_or_default();
+        let cp0_kbd = cp0_keyboard_writable();
         Capabilities {
             capture: true,
             capture_exclusion: true,
-            input_injection: self.mode != ScreenMode::Mini && inner_caps.input_injection,
+            input_injection: cp0_kbd || (self.mode != ScreenMode::Mini && inner_caps.input_injection),
             physical_input_monitoring: inner_caps.physical_input_monitoring,
         }
     }

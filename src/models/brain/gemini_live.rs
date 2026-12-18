@@ -87,6 +87,9 @@ impl Live {
         });
         if matches!(destination, Destination::Brain(_)) {
             setup["tools"] = json!([{"functionDeclarations":tools::declarations(self.motor)}]);
+            if let Some(cp0) = tools::cp0_instructions() {
+                setup["systemInstruction"] = json!({"parts":[{"text":cp0}]});
+            }
         }
         send(&mut socket, json!({"setup":setup})).await?;
         let ack = receive(&mut socket).await?.ok_or_else(invalid_response)?;

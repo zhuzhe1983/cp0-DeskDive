@@ -32,6 +32,30 @@ impl FinishOnSuccess {
     }
 }
 
+pub(super) fn cp0_instructions() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    if crate::desktop::cp0::is_cardputerzero() {
+        return Some(
+            "CardputerZero Hardware Operating Guide:\n\
+             This device is an M5Stack CardputerZero handheld Linux computer with TWO displays:\n\
+             1. Built-in 320x170 Mini LCD (bottom half in dual-screen screenshots, or full image in mini mode): runs APPLaunch and native mini-screen apps. It has NO mouse/touchscreen — NEVER use click/drag/scroll on the mini LCD. Control it via semantic_action intents targeting the internal hardware keyboard:\n\
+             - intent \"cp0_app_left\", target \"1\"..\"10\": press Z to browse left in APPLaunch app list or menus.\n\
+             - intent \"cp0_app_right\", target \"1\"..\"10\": press C to browse right in APPLaunch app list or menus.\n\
+             - intent \"cp0_enter\", target \"\": press Enter to open the centered/highlighted app or confirm.\n\
+             - intent \"cp0_back\", target \"\": press Esc to go back / exit current mini-screen page.\n\
+             - intent \"cp0_home\", target \"\": hold Esc 3s to force return to APPLaunch home.\n\
+             - intent \"cp0_unlock\", target \"\": unlock the CardputerZero lock screen (sends Tab, pauses, then Enter for 'Press TAB to unlock' -> 'Press ENTER to unlock').\n\
+             - intent \"cp0_lock\", target \"\": lock the CardputerZero screen (holds Tab 3s).\n\
+             - intent \"cp0_menu\", target \"4\"|\"5\"|\"6\"|\"7\"|\"8\": trigger the mini LCD bottom softkey menu bar. Unless the screen explicitly states other keys, the bottom row of menu buttons (left-to-right, up to 5 items) maps directly to keys 4, 5, 6, 7, 8 (1st=4, 2nd=5, 3rd=6, 4th=7, 5th=8; e.g. 'settings | share | search | install | detail' -> 4=settings, 5=share, 6=search, 7=install, 8=detail).\n\
+             - intent \"cp0_key\", target key/chord (e.g. \"Tab\", \"Up\", \"Down\", \"Backspace\", \"Space\"): send a single hardware key to the mini LCD.\n\
+             - intent \"cp0_text\", target ASCII string: type text into a mini LCD input box.\n\
+             2. 320x240 Extension Display (top half in dual-screen screenshots, or full image in ext mode): standard desktop monitor; operate with normal click, key, text, scroll, open_url.\n\
+             Important: If the mini LCD shows a lock screen ('Press TAB to unlock' / 'Press ENTER to unlock' / lock icon), call semantic_action with intent \"cp0_unlock\" FIRST before doing anything else. To open an app on the mini LCD carousel, browse with cp0_app_left (Z) / cp0_app_right (C) until centered, then call cp0_enter. To click a bottom-row menu item on the mini LCD, count its 1-based position from the left and call cp0_menu with key \"4\"..\"8\".",
+        );
+    }
+    None
+}
+
 pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
     let coordinate = json!({"type":"number", "minimum":0, "maximum":1});
     let point = json!({
@@ -179,10 +203,14 @@ pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         function("clear", &drawing("Clear the annotations."), json!({}), &[]),
         function(
             "semantic_action",
-            "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window.",
+            if cp0_instructions().is_some() {
+                "Request a native action. Desktop intents: focus_window, launch_app, open_url, clipboard_paste. CardputerZero mini-LCD hardware intents: cp0_app_left (Z, target=steps), cp0_app_right (C, target=steps), cp0_enter (Enter), cp0_back (Esc), cp0_home (hold Esc), cp0_unlock (Tab then Enter), cp0_lock (hold Tab), cp0_menu (bottom softkey bar target=\"4\"..\"8\" for 1st..5th item), cp0_key (target=key), cp0_text (target=ASCII)."
+            } else {
+                "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window."
+            },
             json!({
                 "intent":string,
-                "target":{"type":"string","description":"Plain text such as a window title, application name, URL or paste content."},
+                "target":{"type":"string","description":"Plain text such as a window title, application name, URL, paste content, step count (\"1\"..\"10\"), or hardware key name."},
                 "expected_effect":{"type":"string","description":"Describe the expected change for verification."}
             }),
             &["intent", "target", "expected_effect"],

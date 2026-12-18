@@ -301,10 +301,24 @@ impl Chat {
         turn: &[Value],
         events: &Events<BrainEvent>,
     ) -> Result<Reply, ModelError> {
+        let mut all_messages: Vec<Value> = Vec::with_capacity(messages.len() + turn.len() + 1);
+        let cp0_sys = tools::cp0_instructions();
+        if let Some(sys) = cp0_sys
+            && !matches!(self.protocol, Protocol::Anthropic)
+        {
+            all_messages.push(json!({"role":"system", "content":sys}));
+        }
+        all_messages.extend(messages.iter().cloned());
+        all_messages.extend(turn.iter().cloned());
         let mut payload = json!({
             "model":self.model, "stream":true,
-            "messages":messages.iter().chain(turn).collect::<Vec<_>>(),
+            "messages":all_messages,
         });
+        if let Some(sys) = cp0_sys
+            && matches!(self.protocol, Protocol::Anthropic)
+        {
+            payload["system"] = json!(sys);
+        }
         if let Protocol::DeepSeek(mode) = &self.protocol {
             mode.configure(&mut payload);
         }

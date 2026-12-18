@@ -251,6 +251,24 @@ impl Work {
                             completed_at: Instant::now(),
                         }
                     }
+                    #[cfg(target_os = "linux")]
+                    name if name.starts_with("cp0_") => {
+                        // Return ResultMsg::Executed (empty effect) so Owner::execute skips
+                        // redundant LLM verification while still capturing a fresh screenshot
+                        // immediately for multi-step visual navigation on CardputerZero.
+                        effect.clear();
+                        self.wait(crate::desktop::cp0::execute_cp0_semantic(
+                            name,
+                            &target,
+                            self.ctx.cancellation_token.clone(),
+                        ))
+                        .await?;
+                        Receipt {
+                            observation_id: id,
+                            started_at,
+                            completed_at: Instant::now(),
+                        }
+                    }
                     name if name == "click" || gate::destructive(name) => {
                         let query = if target.trim().is_empty() {
                             intent
