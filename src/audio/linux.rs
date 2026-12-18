@@ -243,31 +243,39 @@ fn check_exit(status: ExitStatus) -> io::Result<()> {
     }
 }
 
-/// Calibrate CardputerZero's onboard ES8389 AMIC gain when still at the factory
-/// 0 dB digital capture level (which sits around ~2-5 RMS and cannot trip VoiceGate).
-/// Uses non-root `amixer -c 1` and never lowers user-raised gains.
+/// Calibrate CardputerZero's onboard ES8389 AMIC gain after PipeWire opens the capture
+/// stream (PipeWire's stream-open hook otherwise resets ADCL Capture Volume to 135 / -28 dB).
+/// Retries transient I2C-1 -5 errors and uses non-root `amixer -c 1`.
 fn ensure_cp0_mic_gain() {
     if !crate::desktop::cp0::is_cardputerzero() {
         return;
     }
     let set = |args: &[&str]| {
-        let _ = std::process::Command::new("amixer")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        for _ in 0..3 {
+            if let Ok(status) = std::process::Command::new("amixer")
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                && status.success()
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     };
     // Ensure onboard AMIC routing (numid=28: 0=AMIC, numid=6: 1=Line 1P, numid=7: 2=Line 1N)
-    // and sweet-spot gain: PGA 12 (+36 dB) + ADC 222 (+15.5 dB) -> quiet ambient ~65 RMS,
-    // speech 800..6000 RMS (cleanly above DeskDive VoiceGate's 480 RMS threshold).
+    // and sweet-spot gain: PGA 12 (+36 dB) + ADC 216 (+12.5 dB) -> quiet ambient ~40-65 RMS,
+    // speech 700..5000 RMS (cleanly above DeskDive VoiceGate's 480 RMS threshold without
+    // false barge-in interrupts on ambient room noise).
     set(&["-q", "-c", "1", "cset", "numid=28", "0"]);
     set(&["-q", "-c", "1", "cset", "numid=6", "1"]);
     set(&["-q", "-c", "1", "cset", "numid=7", "2"]);
     set(&["-q", "-c", "1", "cset", "numid=4", "12"]);
     set(&["-q", "-c", "1", "cset", "numid=5", "12"]);
-    set(&["-q", "-c", "1", "cset", "numid=2", "222"]);
-    set(&["-q", "-c", "1", "cset", "numid=3", "222"]);
+    set(&["-q", "-c", "1", "cset", "numid=2", "216"]);
+    set(&["-q", "-c", "1", "cset", "numid=3", "216"]);
 }
 
 async fn capture(
@@ -276,16 +284,21 @@ async fn capture(
     runtime_dir: Option<&Path>,
     tx: &mpsc::Sender<Result<Pcm, AudioError>>,
 ) -> Result<(), AudioError> {
-    if backend == Backend::PipeWire {
-        let _ = tokio::task::spawn_blocking(ensure_cp0_mic_gain).await;
-    }
     let mut child = command(program, backend, runtime_dir, true, "16000")
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|err| unavailable(program, err))?;
-    // Skip ~280 ms of initial ADC wake-up transient on PipeWire codecs (e.g. ES8389 on CardputerZero)
-    // so waking the microphone never false-triggers voice activity detection.
-    let warmup_frames = if backend == Backend::PipeWire { 14 } else { 0 };
+    if backend == Backend::PipeWire {
+        // Apply ES8389 mic gain *after* PipeWire connects the capture node so WirePlumber
+        // does not overwrite ADCL back to 135 (-28 dB).
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = tokio::task::spawn_blocking(ensure_cp0_mic_gain).await;
+        });
+    }
+    // Skip ~440 ms of initial PipeWire/ADC wake-up & gain-settle frames so startup never
+    // false-triggers voice activity detection.
+    let warmup_frames = if backend == Backend::PipeWire { 22 } else { 0 };
     // Dropping a capture stream must also interrupt a read from a silent device.
     let result = tokio::select! {
         _ = tx.closed() => Ok(()),

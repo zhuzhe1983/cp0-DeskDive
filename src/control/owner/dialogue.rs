@@ -685,6 +685,7 @@ impl Owner {
                 if text.trim().is_empty() {
                     return;
                 }
+                tracing::info!(target: "deskdive::voice", "[voice] {text}");
                 if self.status.state == Running
                     || (self.desktop.capabilities().capture && instant::parse(&text).is_some())
                 {

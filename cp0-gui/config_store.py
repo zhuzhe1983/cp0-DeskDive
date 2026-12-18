@@ -773,6 +773,7 @@ class DeskDiveStore:
             cmd.append("--headless")
         cmd.extend(["--prompt", prompt])
         env = detect_display_env()
+        env.setdefault("RUST_LOG", "deskdive::voice=info,deskdive=warn")
         return subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -861,7 +862,11 @@ class DeskDiveStore:
                 if ln.strip()
             ]
             for ln in reversed(lines):
-                if ln in skip or ln.startswith("Type a command,") or ln.startswith("WARN ") or ln.startswith("INFO "):
+                if ln in skip or ln.startswith("Type a command,") or ln.startswith("WARN ") or ln.startswith("INFO deskdive:"):
+                    continue
+                if " [voice] " in ln:
+                    return "🎤 " + ln.split(" [voice] ", 1)[1].strip()
+                if ln.startswith("INFO "):
                     continue
                 return ln
         except OSError:
@@ -920,6 +925,7 @@ class DeskDiveStore:
             cmd.append("--text-only")
 
         env = detect_display_env()
+        env.setdefault("RUST_LOG", "deskdive::voice=info,deskdive=warn")
         log_path = self.agent_log_path
         try:
             log_fh = open(log_path, "wb")

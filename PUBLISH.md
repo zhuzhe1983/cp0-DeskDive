@@ -6,11 +6,11 @@ Portal: <https://dev.cardputer.cc/#/upload>
 
 ## Package
 
-- Debian package path: `dist/deskdive_0.3.0-m5stack1_arm64.deb` (4,208,372 bytes / 4.0 MB)
+- Debian package path: `dist/deskdive_0.3.0-m5stack1_arm64.deb` (4,228,476 bytes / 4.0 MB)
 - Package: `deskdive`
 - Complete Debian version (including revision): `0.3.0-m5stack1`
-- Package SHA-256: `7a64992ff5161563cf7c9397bb85541e6e7efa6ebc442b87e0e4540d0e59ad12`
-- Native Rust binary SHA-256 (`/usr/bin/deskdive`): `1197f9185b1c1587b473a36bfd28f15dc513c9527492d810cdbc69975dd81317`
+- Package SHA-256: `e2982e7a6e1a0bcc5a637e25ba9d01ef71609adc3c19f7e6386c36b954033580`
+- Native Rust binary SHA-256 (`/usr/bin/deskdive`): `b1a1f5077db59fa17157aae4c00c37eaaf79e5b58891cce1fbfc2820e6b9f9b2`
 - GUI wrapper SHA-256 (`/usr/share/APPLaunch/bin/deskdive-gui`): `ddf574eae342eaa548ce0c8db29796623c4f15766fa6292c3bd3beba06f1d106`
 - Architecture: `arm64`
 - Maintainer: `Zhu Zhe <1917345+zhuzhe1983@users.noreply.github.com>`
@@ -54,7 +54,7 @@ Portal: <https://dev.cardputer.cc/#/upload>
 - Target device: CardputerZero Debian GNU/Linux 13 (trixie) `aarch64` (`192.168.199.179`, GLIBC 2.41, `/dev/fb0` `panel-mipi-dbid` 320×170 RGB565, `/dev/input/event3` `tca8418c`)
 - Timestamped backup paths on device: `/home/pi/backups/deskdive-20261218-171351`, `/home/pi/backups/deskdive-20261218-172124`, `/home/pi/backups/deskdive-20261218-173412`, `/home/pi/backups/deskdive-20261218-200152`, `/home/pi/backups/deskdive-20261218-200754`, `/home/pi/backups/deskdive-20261218-200927`, `/home/pi/backups/deskdive-20261218-215858`, `/home/pi/backups/deskdive-20261218-222110`
 - Previous installed version: `0.3.0-m5stack1` (initial build)
-- Verified installed version and checksums: `0.3.0-m5stack1`, `/usr/bin/deskdive` SHA-256 `1197f9185b1c1587b473a36bfd28f15dc513c9527492d810cdbc69975dd81317`, `/usr/share/APPLaunch/bin/deskdive-gui` SHA-256 `ddf574eae342eaa548ce0c8db29796623c4f15766fa6292c3bd3beba06f1d106`
+- Verified installed version and checksums: `0.3.0-m5stack1`, `/usr/bin/deskdive` SHA-256 `b1a1f5077db59fa17157aae4c00c37eaaf79e5b58891cce1fbfc2820e6b9f9b2`, `/usr/share/APPLaunch/bin/deskdive-gui` SHA-256 `ddf574eae342eaa548ce0c8db29796623c4f15766fa6292c3bd3beba06f1d106`
 - APPLaunch service scope / process UID / active state: `user` / UID `1000` (`pi`) / `active`
 - Real-device verification:
   - Launched directly from `APPLaunch` carousel (with DeskDive icon verified).
