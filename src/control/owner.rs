@@ -200,7 +200,7 @@ fn describe_update(update: &Update) -> Option<String> {
                         "应用右翻 (C)".into()
                     }
                 }
-                "cp0_unlock" => "解锁屏幕 (Tab+Enter)".into(),
+                "cp0_unlock" => "解锁屏幕 (先按Tab再按Enter)".into(),
                 "cp0_lock" => "锁定屏幕 (长按Tab)".into(),
                 "cp0_enter" => "打开应用 (Enter)".into(),
                 "cp0_back" => "返回 (Esc)".into(),

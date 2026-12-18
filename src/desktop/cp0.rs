@@ -480,7 +480,7 @@ enum DualFocus {
 // ---------------------------------------------------------------------------
 // CardputerZero internal keyboard (`/dev/input/cardputer-zero-internal`) evdev
 // injection so DeskDive can directly control APPLaunch, lock screen, and all
-// mini-screen apps (Z/C browse, Tab+Enter unlock, Enter open, Esc back, text).
+// mini-screen apps (Z/C browse, sequential Tab then Enter unlock, Enter open, Esc back, text).
 // ---------------------------------------------------------------------------
 
 const EV_SYN: u16 = 0x00;
@@ -1069,7 +1069,7 @@ impl Cp0Desktop {
         let my0 = f64::from(geom.mini.y);
         if py >= my0 {
             return Err(DesktopError::Unavailable(
-                "CardputerZero mini LCD (bottom half) has no mouse pointer; use semantic_action cp0_app_left (Z), cp0_app_right (C), cp0_enter (Enter), cp0_back (Esc), or cp0_unlock (Tab+Enter)".into(),
+                "CardputerZero mini LCD (bottom half) has no mouse pointer; use semantic_action cp0_app_left (Z), cp0_app_right (C), cp0_enter (Enter), cp0_back (Esc), cp0_home (hold Esc 3s), cp0_menu (keys 4..8), or cp0_unlock (press Tab first, then Enter)".into(),
             ));
         }
         Err(DesktopError::InvalidInput(

@@ -138,8 +138,8 @@ fn cp0_semantic(intent: &str, target: impl Into<String>, effect: &str) -> Update
 }
 
 /// Parse CardputerZero-specific instant voice commands (Z/C app list navigation,
-/// Tab+Enter screen unlock, Tab lock, Enter open, Esc back/home). Handles both
-/// Simplified and Traditional Chinese transcriptions plus English.
+/// sequential Tab then Enter screen unlock, Tab lock, Enter open, Esc back/home,
+/// 4..8 bottom menu keys). Handles both Simplified and Traditional Chinese plus English.
 #[allow(dead_code)]
 pub(super) fn parse_cp0(phrase: &str) -> Option<Update> {
     let phrase = phrase.trim().trim_end_matches(['.', '!', '?', '。', '！', '？']);
